@@ -1,0 +1,610 @@
+use crate::calendar::{AccessRule, Calendar, Event, PatchError};
+use crate::config::{Config, Project};
+use crate::gate::Gate;
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+type Result<T> = std::result::Result<T, String>;
+const LATE_MS: i64 = 30 * 60 * 1000;
+const SEGMENT_MS: i64 = 24 * 60 * 60 * 1000;
+const REPORT_START: &str = "<!-- AutoCal:begin -->";
+const REPORT_END: &str = "<!-- AutoCal:end -->";
+
+pub(crate) struct Ledger {
+    pub(crate) gate: Gate,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct Instruction {
+    pub start_ms: i64,
+    pub project: String,
+    pub summary: String,
+    pub text: String,
+}
+
+fn storage(error: impl std::fmt::Display) -> String {
+    // SQLite errors can contain private paths or event text.
+    let _ = error;
+    "discovery_storage_failed".into()
+}
+
+fn instruction(event: &Event) -> Result<Instruction> {
+    let summary = event.summary.trim();
+    let (project, title) = summary
+        .strip_prefix('[')
+        .and_then(|text| text.split_once(']'))
+        .ok_or("title_requires_registered_alias")?;
+    if title.trim().is_empty() {
+        return Err("task_title_empty".into());
+    }
+    let description = &event.description;
+    let text = if let Some((before, rest)) = description.split_once(REPORT_START) {
+        let (_, after) = rest
+            .split_once(REPORT_END)
+            .ok_or("malformed_autocal_report")?;
+        if rest.matches(REPORT_START).count() != 0 || after.contains(REPORT_END) {
+            return Err("ambiguous_autocal_report".into());
+        }
+        format!("{before}{after}")
+    } else {
+        if description.contains(REPORT_END) {
+            return Err("malformed_autocal_report".into());
+        }
+        description.clone()
+    };
+    if text.trim().is_empty() {
+        return Err("instruction_empty".into());
+    }
+    Ok(Instruction {
+        start_ms: event.start.milliseconds()?,
+        project: project.into(),
+        summary: title.trim().into(),
+        text: text.trim().into(),
+    })
+}
+
+pub(crate) fn access_allowed(config: &Config, rules: &[AccessRule]) -> Result<()> {
+    let mut owners = 0;
+    for rule in rules {
+        // Google secondary calendars also own themselves; this is not a human writer.
+        if rule.role == "owner"
+            && rule.scope.kind == "user"
+            && rule.scope.value.as_deref() == Some(config.calendar_id.as_str())
+        {
+            continue;
+        }
+        match rule.role.as_str() {
+            "owner" | "writer" => {
+                if rule.scope.kind != "user"
+                    || !rule
+                        .scope
+                        .value
+                        .as_ref()
+                        .is_some_and(|email| config.allowed_writers.contains(email))
+                {
+                    return Err("calendar_has_unapproved_writer".into());
+                }
+                owners += 1;
+            }
+            "reader" | "freeBusyReader" | "none" => {}
+            _ => return Err("unknown_calendar_access_role".into()),
+        }
+    }
+    if owners == 0 {
+        return Err("calendar_writer_acl_missing".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate<'a>(
+    config: &'a Config,
+    event: &Event,
+) -> Result<(Instruction, &'a Project)> {
+    if let Some(window) = &config.acceptance_window
+        && (!window.event_ids.contains(&event.id)
+            || event.extended_properties.private.get("autocal.a9_nonce") != Some(&window.nonce))
+    {
+        return Err("outside_explicit_acceptance_scope".into());
+    }
+    if event
+        .extended_properties
+        .private
+        .contains_key("autocal.acceptance")
+    {
+        return Err("acceptance_events_are_never_executable".into());
+    }
+    if event.status == "cancelled" {
+        return Err("cancelled".into());
+    }
+    if event.status != "confirmed"
+        || event.event_type != "default"
+        || event.private_copy
+        || !event.attendees.is_empty()
+        || !event.organizer.is_self
+        || event.organizer.email != config.calendar_id
+        || !config.allowed_writers.contains(&event.creator.email)
+    {
+        return Err("event_source_not_allowed".into());
+    }
+    let instruction = instruction(event)?;
+    let project = config
+        .projects
+        .get(&instruction.project)
+        .ok_or("unknown_project_alias")?;
+    if let Some(window) = &config.acceptance_window
+        && event.id != window.execution_event
+    {
+        return Err("acceptance_report_only_event".into());
+    }
+    Ok((instruction, project))
+}
+
+impl Ledger {
+    pub(crate) fn bind_transport(&self, transport: &str) -> Result<()> {
+        self.gate
+            .connection()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS discovery_transport (
+                id INTEGER PRIMARY KEY CHECK(id=1), transport TEXT NOT NULL
+            );",
+            )
+            .map_err(storage)?;
+        self.gate
+            .connection()
+            .execute(
+                "INSERT INTO discovery_transport VALUES (1,?1) ON CONFLICT(id) DO NOTHING",
+                [transport],
+            )
+            .map_err(storage)?;
+        let bound: String = self
+            .gate
+            .connection()
+            .query_row(
+                "SELECT transport FROM discovery_transport WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if bound != transport {
+            return Err("simulation_and_live_calendar_require_separate_state".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(config: &Config) -> Result<Self> {
+        let gate = Gate::open(&config.state_directory).map_err(storage)?;
+        let integrity: String = gate
+            .connection()
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(storage)?;
+        if integrity != "ok" {
+            return Err("discovery_database_integrity_failed".into());
+        }
+        gate.connection()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS discovery_progress (
+                calendar_id TEXT PRIMARY KEY NOT NULL, cutoff_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_instances (
+                calendar_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                event_json TEXT NOT NULL, phase TEXT NOT NULL, reason TEXT NOT NULL,
+                run_id TEXT UNIQUE, snapshot TEXT, claim_etag TEXT,
+                PRIMARY KEY(calendar_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS discovery_acceptance_scope (
+                id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS acceptance_exclusions (
+                event_id TEXT PRIMARY KEY, reason TEXT NOT NULL
+            );",
+            )
+            .map_err(storage)?;
+        let scope = serde_json::to_string(&config.acceptance_window).map_err(storage)?;
+        gate.connection()
+            .execute(
+                "INSERT INTO discovery_acceptance_scope VALUES(1,?1) ON CONFLICT(id) DO NOTHING",
+                [&scope],
+            )
+            .map_err(storage)?;
+        let bound: String = gate
+            .connection()
+            .query_row(
+                "SELECT scope FROM discovery_acceptance_scope WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if bound != scope {
+            return Err("acceptance_scope_cannot_change_for_existing_state".into());
+        }
+        Ok(Self { gate })
+    }
+
+    pub(crate) fn clock_now(&self) -> Result<i64> {
+        let sample = match crate::clock::sample() {
+            Ok(sample) => sample,
+            Err(_) => {
+                self.gate.fault_clock().map_err(storage)?;
+                return Err("clock_unavailable_claims_paused".into());
+            }
+        };
+        if !self.gate.observe_time(&sample).map_err(storage)? {
+            return Err("clock_fault_new_claims_paused".into());
+        }
+        Ok(sample.wall_ms)
+    }
+
+    fn progress(&self, calendar: &str) -> Result<Option<i64>> {
+        self.gate
+            .connection()
+            .query_row(
+                "SELECT cutoff_ms FROM discovery_progress WHERE calendar_id = ?1",
+                [calendar],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    fn advance(&self, calendar: &str, cutoff: i64) -> Result<()> {
+        self.gate
+            .connection()
+            .execute(
+                "INSERT INTO discovery_progress VALUES (?1, ?2)
+             ON CONFLICT(calendar_id) DO UPDATE SET cutoff_ms = max(cutoff_ms, excluded.cutoff_ms)",
+                params![calendar, cutoff],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn record(&self, config: &Config, event: &Event, lower: i64, cutoff: i64) -> Result<()> {
+        if event.id.is_empty()
+            || event.id.len() > 1024
+            || !event
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("invalid_event_id".into());
+        }
+        let (phase, reason) = if event.status == "cancelled" {
+            ("CANCELLED", "event_cancelled".to_owned())
+        } else {
+            if let Ok(start) = event.start.milliseconds()
+                && (start < lower || start > cutoff)
+            {
+                // timeMin filters END, not START: long-running old events are only candidates.
+                return Ok(());
+            }
+            match validate(config, event) {
+                Err(reason) => ("REJECTED", reason),
+                Ok((instruction, _)) if cutoff.saturating_sub(instruction.start_ms) > LATE_MS => {
+                    ("MISSED", "late_over_30_minutes".into())
+                }
+                Ok(_) => ("CANDIDATE", "discovered".into()),
+            }
+        };
+        let event_json = serde_json::to_string(event).map_err(storage)?;
+        self.gate
+            .connection()
+            .execute(
+                "INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(calendar_id,event_id) DO UPDATE SET
+               event_json=excluded.event_json, phase=excluded.phase, reason=excluded.reason
+             WHERE event_instances.phase = 'CANDIDATE'",
+                params![config.calendar_id, event.id, event_json, phase, reason],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn state(&self, calendar: &str, id: &str, phase: &str, reason: &str) -> Result<()> {
+        let changed = self.gate.connection().execute(
+            "UPDATE event_instances SET phase=?3, reason=?4 WHERE calendar_id=?1 AND event_id=?2",
+            params![calendar, id, phase, reason],
+        ).map_err(storage)?;
+        if changed != 1 {
+            return Err("event_state_missing".into());
+        }
+        Ok(())
+    }
+
+    fn pending(&self, calendar: &str) -> Result<Vec<(String, String)>> {
+        self.gate
+            .connection()
+            .prepare(
+                "SELECT event_id, phase FROM event_instances WHERE calendar_id=?1
+             AND (phase IN ('CANDIDATE','CLAIMING') OR (phase='NEEDS_REVIEW' AND reason LIKE 'claim_%')) ORDER BY rowid",
+            )
+            .map_err(storage)?
+            .query_map([calendar], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(storage)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(storage)
+    }
+
+    pub(crate) fn report(&self, calendar: &str) -> Result<Value> {
+        let rows: Vec<Value> = self.gate.connection().prepare(
+            "SELECT event_id,phase,reason,run_id FROM event_instances WHERE calendar_id=?1 ORDER BY rowid",
+        ).map_err(storage)?.query_map([calendar], |row| Ok(json!({
+            "event_id": row.get::<_, String>(0)?, "phase": row.get::<_, String>(1)?,
+            "reason": row.get::<_, String>(2)?, "run_id": row.get::<_, Option<String>>(3)?
+        }))).map_err(storage)?.collect::<rusqlite::Result<_>>().map_err(storage)?;
+        Ok(
+            json!({"stage": "M1-no-execution", "cutoff_ms": self.progress(calendar)?, "events": rows}),
+        )
+    }
+}
+
+pub(crate) async fn discover(
+    calendar: &impl Calendar,
+    config: &Config,
+    ledger: &Ledger,
+    cutoff: i64,
+) -> Result<()> {
+    let recent = cutoff.checked_sub(LATE_MS).ok_or("scan_time_overflow")?;
+    let mut lower = ledger
+        .progress(&config.calendar_id)?
+        .unwrap_or(recent)
+        .min(recent);
+    if ledger
+        .progress(&config.calendar_id)?
+        .is_some_and(|last| last > cutoff)
+    {
+        return Err("scan_clock_regressed".into());
+    }
+    loop {
+        let upper = lower.saturating_add(SEGMENT_MS).min(cutoff);
+        let mut token: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let page = calendar
+                .list(
+                    lower.checked_sub(1000).ok_or("scan_time_overflow")?,
+                    upper.checked_add(1000).ok_or("scan_time_overflow")?,
+                    token.as_deref(),
+                )
+                .await?;
+            for event in page.items {
+                if config
+                    .acceptance_window
+                    .as_ref()
+                    .is_some_and(|window| !window.event_ids.contains(&event.id))
+                {
+                    ledger.gate.connection().execute(
+                        "INSERT INTO acceptance_exclusions VALUES(?1,'OUT_OF_ACCEPTANCE_SCOPE_NO_CLAIM') ON CONFLICT(event_id) DO NOTHING",
+                        [&event.id]).map_err(storage)?;
+                    continue;
+                }
+                ledger.record(config, &event, lower, cutoff)?;
+            }
+            token = page.next_page_token;
+            match &token {
+                None => break,
+                Some(value)
+                    if value.is_empty() || !seen.insert(value.clone()) || seen.len() > 10_000 =>
+                {
+                    return Err("invalid_event_pagination".into());
+                }
+                _ => {}
+            }
+        }
+        // Every page is durable before moving the last complete segment boundary.
+        ledger.advance(&config.calendar_id, upper)?;
+        if upper == cutoff {
+            return Ok(());
+        }
+        lower = upper;
+    }
+}
+
+pub(crate) async fn claim_candidates(
+    calendar: &impl Calendar,
+    config: &Config,
+    ledger: &Ledger,
+    now: impl Fn() -> Result<i64>,
+) -> Result<()> {
+    // ACL is calendar-level authority. creator/organizer alone never establish writer trust.
+    let rules = match calendar.access().await {
+        Ok(rules) => rules,
+        Err(error) => {
+            for (id, phase) in ledger.pending(&config.calendar_id)? {
+                if phase == "CANDIDATE" {
+                    ledger.state(
+                        &config.calendar_id,
+                        &id,
+                        "CANDIDATE",
+                        "calendar_acl_unverifiable",
+                    )?;
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Err(reason) = access_allowed(config, &rules) {
+        for (id, phase) in ledger.pending(&config.calendar_id)? {
+            if phase == "CANDIDATE" {
+                ledger.state(&config.calendar_id, &id, "REJECTED", &reason)?;
+            }
+        }
+        return Err(reason);
+    }
+    for (id, phase) in ledger.pending(&config.calendar_id)? {
+        if phase != "CANDIDATE" {
+            reconcile_claim(calendar, config, ledger, &id, &now).await?;
+            continue;
+        }
+        let event = calendar.get(&id).await?;
+        let (instruction, project) = match validate(config, &event) {
+            Ok(value) => value,
+            Err(reason) => {
+                ledger.state(&config.calendar_id, &id, "REJECTED", &reason)?;
+                continue;
+            }
+        };
+        let age = now()?
+            .checked_sub(instruction.start_ms)
+            .ok_or("age_overflow")?;
+        if age < 0 {
+            ledger.state(&config.calendar_id, &id, "CANDIDATE", "rescheduled_not_due")?;
+            continue;
+        }
+        if age > LATE_MS {
+            ledger.state(&config.calendar_id, &id, "MISSED", "expired_before_claim")?;
+            continue;
+        }
+        if ["autocal.run_id", "autocal.state", "autocal.claimant"]
+            .iter()
+            .any(|key| event.extended_properties.private.contains_key(*key))
+        {
+            ledger.state(
+                &config.calendar_id,
+                &id,
+                "BLOCKED",
+                "existing_claim_or_terminal_marker",
+            )?;
+            continue;
+        }
+        let transaction = ledger
+            .gate
+            .connection()
+            .unchecked_transaction()
+            .map_err(storage)?;
+        let snapshot = json!({"instruction": instruction, "verification": project});
+        transaction
+            .execute(
+                "UPDATE event_instances SET phase='CLAIMING', reason='claim_intent_persisted',
+               run_id=coalesce(run_id, lower(hex(randomblob(16)))), snapshot=?3, claim_etag=?4,
+               event_json=?5 WHERE calendar_id=?1 AND event_id=?2 AND phase='CANDIDATE'",
+                params![
+                    config.calendar_id,
+                    id,
+                    snapshot.to_string(),
+                    event.etag,
+                    serde_json::to_string(&event).map_err(storage)?
+                ],
+            )
+            .map_err(storage)?;
+        let run: String = transaction
+            .query_row(
+                "SELECT run_id FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
+                params![config.calendar_id, id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        let mut properties = event.extended_properties.private.clone();
+        properties.insert("autocal.run_id".into(), run);
+        properties.insert("autocal.claimant".into(), config.claimant.clone());
+        properties.insert("autocal.state".into(), "CLAIMED".into());
+        match calendar.claim(&event, properties).await {
+            Err(PatchError::Conflict) => {
+                ledger.state(
+                    &config.calendar_id,
+                    &id,
+                    "CANDIDATE",
+                    "etag_conflict_revalidate_next_scan",
+                )?;
+            }
+            Err(PatchError::Rejected(code)) => {
+                ledger.state(
+                    &config.calendar_id,
+                    &id,
+                    "CANDIDATE",
+                    &format!("claim_rejected_http_{code}"),
+                )?;
+            }
+            Ok(()) | Err(PatchError::Unknown) => {
+                // Verify actual server state even after HTTP success or lost response.
+                reconcile_claim(calendar, config, ledger, &id, &now).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn reconcile_claim(
+    calendar: &impl Calendar,
+    config: &Config,
+    ledger: &Ledger,
+    id: &str,
+    now: &impl Fn() -> Result<i64>,
+) -> Result<()> {
+    let (run, snapshot): (String, String) = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id,snapshot FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
+            params![config.calendar_id, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(storage)?;
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage)?;
+    let expected: Instruction =
+        serde_json::from_value(snapshot["instruction"].clone()).map_err(storage)?;
+    let event = match calendar.get(id).await {
+        Ok(event) => event,
+        Err(_) => {
+            return ledger.state(
+                &config.calendar_id,
+                id,
+                "NEEDS_REVIEW",
+                "claim_response_unverifiable_no_resubmit",
+            );
+        }
+    };
+    let own = event.extended_properties.private.get("autocal.run_id") == Some(&run)
+        && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant)
+        && event
+            .extended_properties
+            .private
+            .get("autocal.state")
+            .map(String::as_str)
+            == Some("CLAIMED");
+    if !own {
+        return ledger.state(
+            &config.calendar_id,
+            id,
+            "NEEDS_REVIEW",
+            "claim_identity_unconfirmed_no_resubmit",
+        );
+    }
+    let unchanged = validate(config, &event).is_ok_and(|(value, project)| {
+        value == expected
+            && serde_json::to_value(project)
+                .is_ok_and(|project| project == snapshot["verification"])
+    });
+    if !unchanged {
+        return ledger.state(
+            &config.calendar_id,
+            id,
+            "NEEDS_REVIEW",
+            "claimed_event_changed_no_execution",
+        );
+    }
+    let age = now()?
+        .checked_sub(expected.start_ms)
+        .ok_or("age_overflow")?;
+    if !(0..=LATE_MS).contains(&age) {
+        return ledger.state(
+            &config.calendar_id,
+            id,
+            "MISSED",
+            "claim_confirmed_outside_execution_window",
+        );
+    }
+    ledger.state(
+        &config.calendar_id,
+        id,
+        "CLAIMED",
+        "conditional_claim_verified_no_execution",
+    )
+}
+
+#[cfg(test)]
+#[path = "discovery_tests.rs"]
+mod tests;

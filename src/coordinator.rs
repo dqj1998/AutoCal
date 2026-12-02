@@ -1,0 +1,1537 @@
+use crate::gate::{Admission, Gate};
+use crate::supervisor::{self, Supervisor};
+use axum::body::{Bytes, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[path = "execution.rs"]
+mod execution;
+
+const BODY_LIMIT: usize = 1024 * 1024;
+const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+const EXECUTOR_VERSION: &str = "2.4.3";
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    execution_mode: String,
+    listen: SocketAddr,
+    token: String,
+    state_directory: PathBuf,
+    projects: BTreeMap<String, Project>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    directory: PathBuf,
+    executor_url: String,
+    executor_password: String,
+    #[serde(default)]
+    supervisor: Option<supervisor::Config>,
+}
+
+struct App {
+    token: String,
+    projects: BTreeMap<String, Project>,
+    gate: Arc<Mutex<Gate>>,
+    client: reqwest::Client,
+    supervisors: Arc<Mutex<BTreeMap<PathBuf, Supervisor>>>,
+    schedule: Option<crate::config::Config>,
+    fixture: Option<PathBuf>,
+    lifecycle: tokio::sync::Mutex<()>,
+    _state_lock: fs::File,
+}
+
+#[derive(Debug)]
+struct Fault(StatusCode, &'static str);
+
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        eprintln!("M0 coordinator: HTTP {} {}", self.0.as_u16(), self.1);
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn alias_valid(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 64
+        && alias.as_bytes()[0].is_ascii_alphanumeric()
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn load(path: &Path) -> Result<Config> {
+    let uid = rustix::process::getuid();
+    if uid.is_root() || uid != rustix::process::geteuid() {
+        return Err("coordinator refuses root or a changed effective UID".into());
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.uid() != uid.as_raw()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.len() > 65536
+    {
+        return Err(
+            "coordinator config must be an owned private regular file, at most 64 KiB".into(),
+        );
+    }
+    let config: Config = serde_json::from_slice(&fs::read(path)?).map_err(|error| {
+        format!(
+            "invalid coordinator config at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    Ok(config)
+}
+
+fn prepare(config: Config) -> Result<(SocketAddr, Arc<App>)> {
+    prepare_service(config, None)
+}
+
+fn prepare_service(
+    mut config: Config,
+    schedule: Option<crate::config::Config>,
+) -> Result<(SocketAddr, Arc<App>)> {
+    if config.execution_mode != "trusted-account" {
+        return Err("explicit trusted-account mode is required".into());
+    }
+    if !config.listen.ip().is_loopback() {
+        return Err("coordinator must listen on a loopback address".into());
+    }
+    if config.token.len() < 32 || !config.token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(
+            "coordinator token must contain at least 32 header-safe ASCII characters".into(),
+        );
+    }
+    if !config.state_directory.is_absolute() || config.projects.is_empty() {
+        return Err("an absolute state directory and registered projects are required".into());
+    }
+    for (alias, project) in &mut config.projects {
+        if !alias_valid(alias) || !project.directory.is_absolute() {
+            return Err("invalid project alias or non-absolute project directory".into());
+        }
+        project.directory = project.directory.canonicalize()?;
+        if !fs::symlink_metadata(project.directory.join(".git"))?.is_dir() {
+            return Err("M0 coordinator requires .git directories; worktrees/gitdir symlinks are unsupported".into());
+        }
+        let url =
+            reqwest::Url::parse(&project.executor_url).map_err(|_| "invalid executor origin")?;
+        let ip = url
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok());
+        if url.scheme() != "http"
+            || !ip.is_some_and(|ip| ip.is_loopback())
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || project.executor_password.is_empty()
+        {
+            return Err("executor must be a password-authenticated loopback HTTP origin".into());
+        }
+        project.executor_url = url.origin().ascii_serialization();
+        if let Some(supervisor) = &project.supervisor {
+            if url.host_str() != Some("127.0.0.1") || url.port().is_none() {
+                return Err("supervised executor requires explicit IPv4 loopback port".into());
+            }
+            if supervisor.mcp_servers.iter().any(|name| !alias_valid(name)) {
+                return Err("invalid known MCP server name".into());
+            }
+        }
+    }
+    let supervised: Vec<_> = config
+        .projects
+        .values()
+        .filter(|project| project.supervisor.is_some())
+        .collect();
+    if schedule.is_none() && !supervised.is_empty() && config.projects.len() != 1 {
+        return Err("M0 supervised lifecycle requires one dedicated project/executor".into());
+    }
+    let state_lock = supervisor::exclusive_lock(&config.state_directory)?;
+    let gate = Gate::open(&config.state_directory)?;
+    gate.recover()?;
+    let mut owned = BTreeMap::new();
+    for project in supervised.into_iter().filter(|_| schedule.is_none()) {
+        if !owned.contains_key(&project.directory) {
+            owned.insert(project.directory.clone(), launch(project, &gate)?);
+        }
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    Ok((
+        config.listen,
+        Arc::new(App {
+            token: config.token,
+            projects: config.projects,
+            gate: Arc::new(Mutex::new(gate)),
+            client,
+            supervisors: Arc::new(Mutex::new(owned)),
+            schedule,
+            fixture: None,
+            lifecycle: tokio::sync::Mutex::new(()),
+            _state_lock: state_lock,
+        }),
+    ))
+}
+
+fn launch(project: &Project, gate: &Gate) -> Result<Supervisor> {
+    let port = reqwest::Url::parse(&project.executor_url)?
+        .port()
+        .ok_or("missing port")?;
+    // Never adopt or stop an existing listener. /api/info PID is also checked after launch.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    drop(listener);
+    Supervisor::launch(
+        project.supervisor.as_ref().ok_or("missing supervisor")?,
+        &project.directory,
+        port,
+        &project.executor_password,
+        gate,
+    )
+}
+
+fn supervised_pid(app: &App, project: &Project) -> std::result::Result<Option<u32>, Fault> {
+    if project.supervisor.is_none() {
+        return Ok(None);
+    }
+    app.supervisors
+        .lock()
+        .map_err(|_| storage_fault())?
+        .get(&project.directory)
+        .map(|owner| Some(owner.pid()))
+        .ok_or(Fault(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "owned executor unavailable",
+        ))
+}
+
+fn check_info(app: &App, project: &Project, info: &[u8]) -> std::result::Result<(), Fault> {
+    let value = json_response(info)?;
+    if value["version"] != EXECUTOR_VERSION
+        || supervised_pid(app, project)?
+            .is_some_and(|pid| value["pid"].as_u64() != Some(u64::from(pid)))
+    {
+        return Err(Fault(
+            StatusCode::BAD_GATEWAY,
+            "executor version or owned PID mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value)
+}
+
+fn authenticated(headers: &HeaderMap, token: &str) -> bool {
+    let Some(value) =
+        one_header(headers, "authorization").and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    value.len() == token.len()
+        && value
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Read,
+    Messages,
+    Prompt,
+    Interrupt,
+}
+
+fn operation(method: &Method, path: &str) -> std::result::Result<(Operation, String), Fault> {
+    let segments: Vec<_> = path.split('/').collect();
+    if segments.len() < 4
+        || !segments[0].is_empty()
+        || segments[1] != "api"
+        || segments[2] != "session"
+    {
+        return Err(Fault(
+            StatusCode::NOT_IMPLEMENTED,
+            "API route is not enabled by the M0 coordinator",
+        ));
+    }
+    let session = segments[3];
+    if session.is_empty()
+        || session.len() > 128
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(Fault(StatusCode::BAD_REQUEST, "invalid session ID"));
+    }
+    let action = match (method, &segments[4..]) {
+        (&Method::GET, []) => Operation::Read,
+        (&Method::GET, ["message"]) => Operation::Messages,
+        (&Method::POST, ["prompt"]) => Operation::Prompt,
+        (&Method::POST, ["interrupt"]) => Operation::Interrupt,
+        _ => {
+            return Err(Fault(
+                StatusCode::NOT_IMPLEMENTED,
+                "API route is not enabled by the M0 coordinator",
+            ));
+        }
+    };
+    Ok((action, session.to_owned()))
+}
+
+async fn upstream(
+    app: &App,
+    project: &Project,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> std::result::Result<(StatusCode, Bytes), Fault> {
+    if app.schedule.is_some() && project.supervisor.is_some() {
+        let gate = app.gate.clone();
+        let owners = app.supervisors.clone();
+        let target = project.clone();
+        let launched = tokio::task::spawn_blocking(move || {
+            let gate = gate.lock().map_err(|_| storage_fault())?;
+            let mut owners = owners.lock().map_err(|_| storage_fault())?;
+            if owners.contains_key(&target.directory) {
+                return Ok(false);
+            }
+            owners.insert(
+                target.directory.clone(),
+                launch(&target, &gate).map_err(|_| storage_fault())?,
+            );
+            Ok::<_, Fault>(true)
+        })
+        .await
+        .map_err(|_| storage_fault())??;
+        if launched {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                // Only readiness reads may repeat; the caller's mutation is never retried.
+                match tokio::time::timeout_at(
+                    deadline,
+                    upstream_request(app, project, Method::GET, "/api/info", Bytes::new()),
+                )
+                .await
+                {
+                    Ok(Ok((_, info))) => {
+                        check_info(app, project, &info)?;
+                        break;
+                    }
+                    _ if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => {
+                        return Err(Fault(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "owned executor startup timed out",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    upstream_request(app, project, method, path, body).await
+}
+
+async fn upstream_request(
+    app: &App,
+    project: &Project,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> std::result::Result<(StatusCode, Bytes), Fault> {
+    let mut response = app
+        .client
+        .request(method, format!("{}{path}", project.executor_url))
+        .basic_auth("opencode", Some(&project.executor_password))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| {
+            Fault(
+                StatusCode::BAD_GATEWAY,
+                "executor request failed; no retry or automatic unlock",
+            )
+        })?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(Fault(StatusCode::BAD_GATEWAY, "executor redirect refused"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        Fault(
+            StatusCode::BAD_GATEWAY,
+            "executor response lost; no retry or automatic unlock",
+        )
+    })? {
+        if bytes.len() + chunk.len() > RESPONSE_LIMIT {
+            return Err(Fault(
+                StatusCode::BAD_GATEWAY,
+                "executor response exceeds limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(Fault(
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            "executor rejected request; submitted leases remain blocked",
+        ));
+    }
+    Ok((status, Bytes::from(bytes)))
+}
+
+fn json_response(bytes: &[u8]) -> std::result::Result<Value, Fault> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| Fault(StatusCode::BAD_GATEWAY, "invalid executor JSON response"))
+}
+
+fn now_ms() -> std::result::Result<i64, Fault> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| duration.as_millis().try_into().ok())
+        .ok_or(Fault(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wall clock unavailable",
+        ))
+}
+
+async fn with_gate<T: Send + 'static>(
+    app: &App,
+    action: impl FnOnce(&Gate) -> std::result::Result<T, Fault> + Send + 'static,
+) -> std::result::Result<T, Fault> {
+    let gate = app.gate.clone();
+    tokio::task::spawn_blocking(move || {
+        let gate = gate.lock().map_err(|_| storage_fault())?;
+        observed_now(&gate)?;
+        action(&gate)
+    })
+    .await
+    .map_err(|_| storage_fault())?
+}
+
+fn observed_now(gate: &Gate) -> std::result::Result<i64, Fault> {
+    match crate::clock::sample() {
+        Ok(sample) => {
+            gate.observe_time(&sample).map_err(|_| storage_fault())?;
+            Ok(sample.wall_ms)
+        }
+        Err(_) => {
+            gate.fault_clock().map_err(|_| storage_fault())?;
+            // A latched fault requests stop for every in-flight run regardless of its UTC deadline.
+            Ok(0)
+        }
+    }
+}
+
+fn storage_fault() -> Fault {
+    Fault(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "durable lifecycle storage unavailable",
+    )
+}
+
+async fn reserve(
+    app: &App,
+    project: &Project,
+    alias: &str,
+    session: &str,
+) -> std::result::Result<bool, Fault> {
+    let directory = project.directory.clone();
+    let alias = alias.to_owned();
+    let session = session.to_owned();
+    with_gate(app, move |gate| {
+        match gate
+            .acquire_run(&directory, &alias, &session, now_ms()?)
+            .map_err(|_| storage_fault())?
+        {
+            // Dropping the receipt does not release the durable lease.
+            Admission::Acquired(_) => Ok(true),
+            Admission::Busy(_) => Ok(false),
+        }
+    })
+    .await
+}
+
+async fn handle(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> std::result::Result<Response, Fault> {
+    if !authenticated(request.headers(), &app.token) {
+        return Err(Fault(
+            StatusCode::UNAUTHORIZED,
+            "coordinator authentication required",
+        ));
+    }
+    if request.headers().contains_key("origin") || request.uri().query().is_some() {
+        return Err(Fault(
+            StatusCode::BAD_REQUEST,
+            "browser origins and query parameters are unsupported",
+        ));
+    }
+    let _operation = app.lifecycle.lock().await;
+    let alias = one_header(request.headers(), "x-autocal-project").ok_or(Fault(
+        StatusCode::BAD_REQUEST,
+        "one project alias header is required",
+    ))?;
+    let project = app
+        .projects
+        .get(alias)
+        .ok_or(Fault(StatusCode::NOT_FOUND, "project is not registered"))?;
+    if request.method() == Method::GET && request.uri().path() == "/autocal/repository" {
+        let directory = project.directory.clone();
+        return Ok(Json(
+            with_gate(&app, move |gate| {
+                gate.inspect(&directory).map_err(|_| storage_fault())
+            })
+            .await?,
+        )
+        .into_response());
+    }
+    if request.method() == Method::GET && request.uri().path() == "/autocal/readiness" {
+        let dormant = app.schedule.is_some()
+            && project.supervisor.is_some()
+            && !app
+                .supervisors
+                .lock()
+                .map_err(|_| storage_fault())?
+                .contains_key(&project.directory);
+        if !dormant {
+            let (_, info) = upstream(&app, project, Method::GET, "/api/info", Bytes::new()).await?;
+            check_info(&app, project, &info)?;
+        }
+        let directory = project.directory.clone();
+        let state = with_gate(&app, move |gate| {
+            gate.inspect(&directory).map_err(|_| storage_fault())
+        })
+        .await?;
+        return Ok(Json(json!({
+            "protocol": if project.supervisor.is_some() { "autocal-m0-supervised-v1" } else { "autocal-m0-read-v1" },
+            "ready": true,
+            "execution_mode": "trusted-account",
+            "executor_version": if dormant { None } else { Some(EXECUTOR_VERSION) },
+            "executor_running": !dormant,
+            "blocked": state["blocked"],
+            "clock_faulted": state["clock_faulted"],
+            "stop_verified": false,
+            "unlock_supported": false,
+            "supervised_continuation": project.supervisor.is_some()
+        }))
+        .into_response());
+    }
+    let alias = alias.to_owned();
+    let (action, session) = operation(request.method(), request.uri().path())?;
+    let (parts, body) = request.into_parts();
+    let body = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, BODY_LIMIT))
+        .await
+        .map_err(|_| Fault(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
+        .map_err(|_| {
+            Fault(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid or oversized request body",
+            )
+        })?;
+    if action == Operation::Prompt {
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|_| Fault(StatusCode::BAD_REQUEST, "invalid prompt JSON"))?;
+        let object = value.as_object().ok_or(Fault(
+            StatusCode::BAD_REQUEST,
+            "prompt must be a JSON object",
+        ))?;
+        if object.keys().any(|key| key != "text" && key != "delivery")
+            || !object
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+            || object.get("delivery").is_some_and(|value| value != "queue")
+        {
+            return Err(Fault(
+                StatusCode::BAD_REQUEST,
+                "M0 supports nonempty text prompts with queue delivery only",
+            ));
+        }
+    } else if !body.is_empty()
+        && (matches!(action, Operation::Read | Operation::Messages) || body.as_ref() != b"{}")
+    {
+        return Err(Fault(StatusCode::BAD_REQUEST, "unexpected request body"));
+    }
+
+    let (_, info) = upstream(&app, project, Method::GET, "/api/info", Bytes::new()).await?;
+    check_info(&app, project, &info)?;
+    let (_, bytes) = upstream(
+        &app,
+        project,
+        Method::GET,
+        &format!("/api/session/{session}"),
+        Bytes::new(),
+    )
+    .await?;
+    let value = json_response(&bytes)?;
+    let directory = value["data"]["location"]["directory"]
+        .as_str()
+        .ok_or(Fault(
+            StatusCode::BAD_GATEWAY,
+            "executor session has no directory",
+        ))?;
+    if value["data"]["id"] != session || Path::new(directory) != project.directory {
+        return Err(Fault(
+            StatusCode::CONFLICT,
+            "session does not belong to the selected project",
+        ));
+    }
+    if action == Operation::Read {
+        return Ok((
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            bytes,
+        )
+            .into_response());
+    }
+    if action == Operation::Messages {
+        let (_, messages) = upstream(
+            &app,
+            project,
+            Method::GET,
+            &format!("/api/session/{session}/message?order=desc&limit=10"),
+            Bytes::new(),
+        )
+        .await?;
+        if !json_response(&messages)?["data"].is_array() {
+            return Err(Fault(StatusCode::BAD_GATEWAY, "invalid session timeline"));
+        }
+        return Ok((
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            messages,
+        )
+            .into_response());
+    }
+    if action == Operation::Prompt
+        && let Some(regression) = app
+            .schedule
+            .as_ref()
+            .and_then(|config| config.handoff_regression.as_ref())
+    {
+        let value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+        regression
+            .manual(
+                &alias,
+                &session,
+                value["text"].as_str().ok_or_else(storage_fault)?,
+            )
+            .map_err(|_| {
+                Fault(
+                    StatusCode::FORBIDDEN,
+                    "single regression permit unavailable; no submission",
+                )
+            })?;
+    } else if action == Operation::Prompt
+        && let Some(window) = app
+            .schedule
+            .as_ref()
+            .and_then(|config| config.acceptance_window.as_ref())
+    {
+        let value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+        window
+            .manual(
+                &alias,
+                &session,
+                value["text"].as_str().ok_or_else(storage_fault)?,
+            )
+            .map_err(|_| {
+                Fault(
+                    StatusCode::FORBIDDEN,
+                    "bounded acceptance permit unavailable; no submission",
+                )
+            })?;
+    }
+    let acquired = reserve(&app, project, &alias, &session).await?;
+    if !acquired && action == Operation::Prompt {
+        return Err(Fault(
+            StatusCode::CONFLICT,
+            "repository blocked; stop verification and recovery required",
+        ));
+    }
+    if project.supervisor.is_some() {
+        let directory = project.directory.clone();
+        let generation = app
+            .supervisors
+            .lock()
+            .map_err(|_| storage_fault())?
+            .get(&project.directory)
+            .ok_or_else(storage_fault)?
+            .generation()
+            .to_owned();
+        if acquired {
+            with_gate(&app, move |gate| {
+                gate.bind_generation(&generation, &directory)
+                    .map_err(|_| storage_fault())
+            })
+            .await?;
+        } else {
+            let run = with_gate(&app, move |gate| {
+                gate.generation_run(&generation)
+                    .map_err(|_| storage_fault())
+            })
+            .await?;
+            if !run.is_some_and(|(run, _)| run.session == session) {
+                return Err(Fault(
+                    StatusCode::CONFLICT,
+                    "interrupt does not match owned run",
+                ));
+            }
+        }
+    }
+    if action == Operation::Interrupt {
+        let directory = project.directory.clone();
+        let session = session.clone();
+        with_gate(&app, move |gate| {
+            gate.request_stop(&directory, &session)
+                .map_err(|_| storage_fault())
+        })
+        .await?;
+    }
+    if project.supervisor.is_some() && action == Operation::Prompt {
+        let sessions = data(&app, project, "/api/session").await?;
+        let sessions = array(&sessions)?;
+        let active = data(&app, project, "/api/session/active").await?;
+        let inbox = data(&app, project, &format!("/api/session/{session}/inbox")).await?;
+        let shells = data(
+            &app,
+            project,
+            &format!("/api/shell?{}", location_query(project)),
+        )
+        .await?;
+        let mcp = data(
+            &app,
+            project,
+            &format!("/api/mcp?{}", location_query(project)),
+        )
+        .await?;
+        let known = &project
+            .supervisor
+            .as_ref()
+            .ok_or_else(storage_fault)?
+            .mcp_servers;
+        if !known_sessions(&app, project, sessions, Some(&session)).await?
+            || !active.as_object().is_some_and(|active| active.is_empty())
+            || !array(&inbox)?.is_empty()
+            || !array(&shells)?.is_empty()
+            || array(&mcp)?.iter().any(|server| {
+                !server["name"]
+                    .as_str()
+                    .is_some_and(|name| known.iter().any(|known| known == name))
+            })
+        {
+            return Err(Fault(
+                StatusCode::CONFLICT,
+                "pre-existing execution or pending work; lease retained",
+            ));
+        }
+    }
+    let body = if action == Operation::Prompt && app.schedule.is_some() {
+        let target = session.clone();
+        let result=with_gate(&app,move|gate|{
+            gate.connection().query_row(
+                "SELECT s.result FROM known_sessions k JOIN scheduled_runs s ON s.run_id=k.run_id WHERE k.session=?1 AND s.result IS NOT NULL",
+                [target],|row|row.get::<_,String>(0)).optional().map_err(|_|storage_fault())
+        }).await?;
+        if let Some(result) = result {
+            let result: Value = serde_json::from_str(&result).map_err(|_| storage_fault())?;
+            if result["session_id"] != session {
+                return Err(storage_fault());
+            }
+            let mut value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+            value["text"] = json!(crate::handoff::prompt(
+                value["text"].as_str().ok_or_else(storage_fault)?,
+                &result
+            ));
+            Bytes::from(value.to_string())
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    let result = upstream(&app, project, parts.method, parts.uri.path(), body).await;
+    let directory = project.directory.clone();
+    let session = session.clone();
+    let acknowledged = result.is_ok();
+    with_gate(&app, move |gate| {
+        if action == Operation::Interrupt {
+            gate.stop_result(&directory, &session, acknowledged)
+        } else {
+            gate.note(
+                &directory,
+                &session,
+                if acknowledged {
+                    "submission_acknowledged_stop_unverified"
+                } else {
+                    "submission_delivery_unknown"
+                },
+            )
+        }
+        .map_err(|_| storage_fault())
+    })
+    .await?;
+    let (status, bytes) = result?;
+    if status != StatusCode::NO_CONTENT {
+        json_response(&bytes)?;
+    }
+    if project.supervisor.is_some() && action == Operation::Prompt {
+        let value = json_response(&bytes)?;
+        let inbox = value["data"]["id"]
+            .as_str()
+            .filter(|id| alias_valid(id))
+            .ok_or(Fault(
+                StatusCode::BAD_GATEWAY,
+                "missing submission identity; lease retained",
+            ))?
+            .to_owned();
+        let generation = app
+            .supervisors
+            .lock()
+            .map_err(|_| storage_fault())?
+            .get(&project.directory)
+            .ok_or_else(storage_fault)?
+            .generation()
+            .to_owned();
+        with_gate(&app, move |gate| {
+            gate.generation_submission(&generation, &inbox)
+                .map_err(|_| storage_fault())
+        })
+        .await?;
+    }
+    // Neither a response nor an interrupt acknowledgement proves descendants stopped.
+    Ok((
+        status,
+        [
+            ("content-type", "application/json"),
+            ("x-autocal-repository-state", "blocked"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn expire(app: &App) -> std::result::Result<(), Fault> {
+    let runs = with_gate(app, |gate| {
+        gate.claim_expired(observed_now(gate)?)
+            .map_err(|_| storage_fault())
+    })
+    .await?;
+    for run in runs {
+        let acknowledged = if let Some(project) = app
+            .projects
+            .get(&run.project)
+            .filter(|project| project.directory == run.repository)
+        {
+            // Revalidate the original session instead of trusting a possibly changed executor.
+            let info = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await;
+            let version_ok = info
+                .ok()
+                .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+                .is_some_and(|value| value["version"] == EXECUTOR_VERSION);
+            let response = upstream(
+                app,
+                project,
+                Method::GET,
+                &format!("/api/session/{}", run.session),
+                Bytes::new(),
+            )
+            .await;
+            let valid = response
+                .ok()
+                .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+                .is_some_and(|value| {
+                    value["data"]["id"] == run.session
+                        && value["data"]["location"]["directory"].as_str()
+                            == run.repository.to_str()
+                });
+            version_ok
+                && valid
+                && upstream(
+                    app,
+                    project,
+                    Method::POST,
+                    &format!("/api/session/{}/interrupt", run.session),
+                    Bytes::new(),
+                )
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+        with_gate(app, move |gate| {
+            gate.stop_result(&run.repository, &run.session, acknowledged)
+                .map_err(|_| storage_fault())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn data(app: &App, project: &Project, path: &str) -> std::result::Result<Value, Fault> {
+    let (_, bytes) = upstream(app, project, Method::GET, path, Bytes::new()).await?;
+    let value = json_response(&bytes)?;
+    value
+        .get("data")
+        .cloned()
+        .ok_or(Fault(StatusCode::BAD_GATEWAY, "missing lifecycle data"))
+}
+
+fn array(value: &Value) -> std::result::Result<&Vec<Value>, Fault> {
+    value
+        .as_array()
+        .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid lifecycle array"))
+}
+
+fn item_id(value: &Value) -> std::result::Result<&str, Fault> {
+    value["id"]
+        .as_str()
+        .filter(|id| alias_valid(id))
+        .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid lifecycle ID"))
+}
+
+fn location_query(project: &Project) -> String {
+    let mut query = reqwest::Url::parse("http://127.0.0.1").expect("literal URL");
+    query.query_pairs_mut().append_pair(
+        "location[directory]",
+        project.directory.to_str().unwrap_or(""),
+    );
+    query.query().unwrap_or("").to_owned()
+}
+
+async fn known_sessions(
+    app: &App,
+    project: &Project,
+    sessions: &[Value],
+    session: Option<&str>,
+) -> std::result::Result<bool, Fault> {
+    if sessions
+        .iter()
+        .any(|item| item["location"]["directory"].as_str() != project.directory.to_str())
+        || session.is_some_and(|id| !sessions.iter().any(|item| item["id"] == id))
+    {
+        return Ok(false);
+    }
+    if app.schedule.is_none() {
+        return Ok(sessions.len() <= 1
+            && sessions
+                .iter()
+                .all(|item| session.is_none_or(|id| item["id"] == id)));
+    }
+    let ids = sessions
+        .iter()
+        .map(|item| item_id(item).map(str::to_owned))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let directory = project.directory.clone();
+    with_gate(app, move |gate| {
+        for id in ids {
+            let known:bool=gate.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM known_sessions WHERE session=?1 AND repository=?2)",
+                rusqlite::params![id,directory.to_str()],|r|r.get(0)).map_err(|_|storage_fault())?;
+            if !known {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+    .await
+}
+
+async fn quiesce(
+    app: &App,
+    project: &Project,
+    session: Option<&str>,
+) -> std::result::Result<(), Fault> {
+    let (_, info) = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await?;
+    check_info(app, project, &info)?;
+    let sessions = data(app, project, "/api/session").await?;
+    let sessions = array(&sessions)?;
+    if !known_sessions(app, project, sessions, session).await? {
+        return Err(Fault(
+            StatusCode::CONFLICT,
+            "unknown executor session; generation retained",
+        ));
+    }
+    for item in sessions {
+        let id = item_id(item)?;
+        let inbox = data(app, project, &format!("/api/session/{id}/inbox")).await?;
+        for pending in array(&inbox)? {
+            let pending = item_id(pending)?;
+            upstream(
+                app,
+                project,
+                Method::DELETE,
+                &format!("/api/session/{id}/inbox/{pending}"),
+                Bytes::new(),
+            )
+            .await?;
+        }
+        upstream(
+            app,
+            project,
+            Method::POST,
+            &format!("/api/session/{id}/interrupt"),
+            Bytes::new(),
+        )
+        .await?;
+    }
+    let query = location_query(project);
+    let shells = data(app, project, &format!("/api/shell?{query}")).await?;
+    for shell in array(&shells)? {
+        let id = item_id(shell)?;
+        upstream(
+            app,
+            project,
+            Method::DELETE,
+            &format!("/api/shell/{id}?{query}"),
+            Bytes::new(),
+        )
+        .await?;
+    }
+    let mcp = data(app, project, &format!("/api/mcp?{query}")).await?;
+    let known = &project
+        .supervisor
+        .as_ref()
+        .ok_or_else(storage_fault)?
+        .mcp_servers;
+    for server in array(&mcp)? {
+        let name = server["name"]
+            .as_str()
+            .filter(|name| known.iter().any(|known| known == name))
+            .ok_or(Fault(
+                StatusCode::CONFLICT,
+                "unregistered MCP server; generation retained",
+            ))?;
+        upstream(
+            app,
+            project,
+            Method::POST,
+            &format!("/api/experimental/mcp/{name}/disconnect?{query}"),
+            Bytes::new(),
+        )
+        .await?;
+    }
+    // Acknowledgements are not evidence: independently read back pending/executing state.
+    for _ in 0..30 {
+        let active = data(app, project, "/api/session/active").await?;
+        let active = active
+            .as_object()
+            .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid active sessions"))?;
+        let mut empty = active.is_empty();
+        for item in sessions {
+            let id = item_id(item)?;
+            empty &=
+                array(&data(app, project, &format!("/api/session/{id}/inbox")).await?)?.is_empty();
+            empty &= array(&data(app, project, &format!("/api/session/{id}/permission")).await?)?
+                .is_empty();
+        }
+        empty &= array(&data(app, project, &format!("/api/shell?{query}")).await?)?.is_empty();
+        empty &= array(&data(app, project, &format!("/api/mcp?{query}")).await?)?
+            .iter()
+            .all(|server| {
+                server["status"]["status"] == "disabled"
+                    && server["name"]
+                        .as_str()
+                        .is_some_and(|name| known.iter().any(|known| known == name))
+            });
+        if empty {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(Fault(
+        StatusCode::CONFLICT,
+        "executor still has pending or active work",
+    ))
+}
+
+async fn rotate(
+    app: &App,
+    project: &Project,
+    session: Option<&str>,
+    restart: bool,
+) -> std::result::Result<(), Fault> {
+    if app.schedule.is_some()
+        && !app
+            .supervisors
+            .lock()
+            .map_err(|_| storage_fault())?
+            .contains_key(&project.directory)
+    {
+        return Ok(());
+    }
+    quiesce(app, project, session).await?;
+    let restart = restart && app.schedule.is_none();
+    let gate = app.gate.clone();
+    let supervisor = app.supervisors.clone();
+    let project = project.clone();
+    tokio::task::spawn_blocking(move || {
+        let gate = gate.lock().map_err(|_| storage_fault())?;
+        let mut slot = supervisor.lock().map_err(|_| storage_fault())?;
+        let owner = slot.get_mut(&project.directory).ok_or_else(storage_fault)?;
+        gate.generation_quiescent(owner.generation())
+            .map_err(|_| storage_fault())?;
+        let proof = owner.stop(&gate).map_err(|_| {
+            Fault(
+                StatusCode::CONFLICT,
+                "owned stop unverified; lease retained",
+            )
+        })?;
+        gate.finish_generation(&proof)
+            .map_err(|_| storage_fault())?;
+        slot.remove(&project.directory);
+        if restart {
+            slot.insert(
+                project.directory.clone(),
+                launch(&project, &gate).map_err(|_| storage_fault())?,
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| storage_fault())?
+}
+
+async fn reconcile(app: &App) -> std::result::Result<(), Fault> {
+    let _operation = app.lifecycle.lock().await;
+    if !app
+        .projects
+        .values()
+        .any(|project| project.supervisor.is_some())
+    {
+        return expire(app).await;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for project in app
+        .projects
+        .values()
+        .filter(|project| project.supervisor.is_some())
+    {
+        if seen.insert(project.directory.clone()) {
+            reconcile_project(app, project).await?;
+        }
+    }
+    if app
+        .schedule
+        .as_ref()
+        .is_some_and(|config| !config.service.as_ref().is_some_and(|s| s.manual_only))
+    {
+        execution::admit(app).await?;
+        execution::healthy(app).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<(), Fault> {
+    let gate = app.gate.clone();
+    let owner = app.supervisors.clone();
+    let repository = project.directory.clone();
+    let app_schedule = app.schedule.is_some();
+    let run = tokio::task::spawn_blocking(move || {
+        let gate = gate.lock().map_err(|_| storage_fault())?;
+        let mut owner = owner.lock().map_err(|_| storage_fault())?;
+        let Some(owner) = owner.get_mut(&repository) else {
+            return if app_schedule {
+                Ok(None)
+            } else {
+                Err(storage_fault())
+            };
+        };
+        owner.observe(&gate).map_err(|_| storage_fault())?;
+        gate.claim_expired(observed_now(&gate)?)
+            .map_err(|_| storage_fault())?;
+        gate.generation_run(owner.generation())
+            .map_err(|_| storage_fault())
+    })
+    .await
+    .map_err(|_| storage_fault())??;
+    if let Some((run, inbox)) = run {
+        if app.schedule.is_some()
+            && execution::reconcile(app, project, &run, inbox.as_deref()).await?
+        {
+            return Ok(());
+        }
+        let mut completed = false;
+        if !run.stop_requested
+            && let Some(inbox) = inbox
+        {
+            let messages = data(
+                app,
+                project,
+                &format!("/api/session/{}/message?order=desc&limit=100", run.session),
+            )
+            .await?;
+            let messages = array(&messages)?;
+            if let Some(index) = messages.iter().position(|message| message["id"] == inbox) {
+                completed = messages[..index].iter().any(|message| {
+                    message["type"] == "idle"
+                        && matches!(
+                            message["outcome"].as_str(),
+                            Some("succeeded" | "failed" | "interrupted")
+                        )
+                        && message["time"]["created"]
+                            .as_i64()
+                            .is_some_and(|time| time >= run.started_at_ms)
+                });
+            }
+        }
+        if run.stop_requested || completed {
+            rotate(app, project, Some(&run.session), true).await?;
+        }
+    }
+    Ok(())
+}
+fn router(app: Arc<App>) -> Router {
+    Router::new().fallback(handle).with_state(app)
+}
+
+pub fn run(config: &Path) -> Result<()> {
+    let (listen, app) = prepare(load(config)?)?;
+    run_app(listen, app)
+}
+
+pub(crate) fn serve(path: &Path, fixture: Option<PathBuf>) -> Result<()> {
+    let schedule =
+        crate::config::Config::load(path).map_err(|_| "invalid_private_service_config")?;
+    let service = schedule
+        .service
+        .as_ref()
+        .ok_or("service_configuration_required")?;
+    if fixture.is_none() && schedule.oauth.is_none() {
+        return Err("oauth_configuration_required".into());
+    }
+    if let Some(directory) = &fixture {
+        supervisor::private_directory(directory)?;
+        supervisor::private_directory(&directory.join("telegram"))?;
+    }
+    let ledger = crate::discovery::Ledger::open(&schedule)?;
+    ledger.bind_transport(if fixture.is_some() {
+        "synthetic-service-v1"
+    } else {
+        "google-calendar-v3"
+    })?;
+    crate::outbox::initialize(&ledger.gate)?;
+    drop(ledger);
+    let mut projects = BTreeMap::new();
+    for (alias, project) in &schedule.projects {
+        let executor = project
+            .executor
+            .as_ref()
+            .ok_or("project_executor_required")?;
+        if let Some(existing) = projects
+            .values()
+            .find(|p: &&Project| p.directory == project.directory)
+            && (existing.executor_url != executor.url
+                || existing.executor_password != executor.password
+                || existing.supervisor.as_ref().is_none_or(|s| {
+                    s.runtime_directory != executor.supervisor.runtime_directory
+                        || s.executable != executor.supervisor.executable
+                        || s.mcp_servers != executor.supervisor.mcp_servers
+                }))
+        {
+            return Err("aliases_of_one_repository_must_share_one_executor".into());
+        }
+        projects.insert(
+            alias.clone(),
+            Project {
+                directory: project.directory.clone(),
+                executor_url: executor.url.clone(),
+                executor_password: executor.password.clone(),
+                supervisor: Some(executor.supervisor.clone()),
+            },
+        );
+    }
+    let gateway = Config {
+        execution_mode: schedule.execution_mode.clone(),
+        listen: service.listen,
+        token: service.token.clone(),
+        state_directory: schedule.state_directory.clone(),
+        projects,
+    };
+    let (listen, mut app) = prepare_service(gateway, Some(schedule))?;
+    Arc::get_mut(&mut app)
+        .ok_or("service_configuration_shared_early")?
+        .fixture = fixture;
+    run_app(listen, app)
+}
+
+fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
+    if let Some(config) = &app.schedule {
+        crate::ops::log(config, "service_starting");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let scheduler=app.schedule.clone().filter(|config|!config.service.as_ref().is_some_and(|s|s.manual_only)).map(|config|{
+                let fixture=app.fixture.clone();
+                let stopping=stopping.clone();
+                let gate=app.gate.clone();
+                tokio::task::spawn_blocking(move||crate::scheduler::worker(config,fixture,stopping,gate))
+            });
+            let watchdog_stopping = stopping.clone();
+            let watchdog_app = app.clone();
+            let watchdog = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    interval.tick().await;
+                    if watchdog_stopping.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                    if let Err(fault)=reconcile(&watchdog_app).await {
+                        eprintln!("M0 lifecycle reconciliation failed; uncertain leases remain blocked");
+                        eprintln!("AutoCal lifecycle reason: {}",fault.1);
+                        if let Some(config)=&watchdog_app.schedule {crate::ops::log(config,"lifecycle_reconciliation_failed_lease_retained");}
+                        let _=execution::fault(&watchdog_app).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            });
+            println!(
+                "{}",
+                json!({
+                    "status": "listening", "address": listener.local_addr()?.to_string(),
+                    "execution_mode": "trusted-account", "lease_recovery": "supervisor-evidence-only"
+                })
+            );
+            std::io::stdout().flush()?;
+            axum::serve(listener, router(app.clone()))
+                .with_graceful_shutdown(async move {
+                    tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+                    stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("M0 coordinator stopping; repository leases remain retained");
+                })
+                .await?;
+            let _ = watchdog.await;
+            if let Some(scheduler)=scheduler
+                && !matches!(scheduler.await,Ok(Ok(()))) {
+                    eprintln!("AutoCal scheduler exited with an error; no execution replay");
+            }
+            let _operation = app.lifecycle.lock().await;
+            let mut seen=std::collections::BTreeSet::new();
+            for project in app.projects.values().filter(|project| project.supervisor.is_some()) {
+                if !seen.insert(project.directory.clone()) {continue;}
+                if rotate(&app, project, None, false).await.is_err() {
+                    eprintln!("M0 shutdown unverified; generation and lease remain quarantined");
+                }
+                if let Some(config)=&app.schedule {crate::ops::log(config,"service_stopped_review_durable_receipts");}
+            }
+            Ok(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deadline_interrupt_is_durable_one_shot_and_never_releases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("project");
+        fs::create_dir_all(directory.join(".git")).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let observed_directory = directory.clone();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let observed_stops = stops.clone();
+        let executor = Router::new()
+            .route(
+                "/api/info",
+                axum::routing::get(|| async { Json(json!({ "version": EXECUTOR_VERSION })) }),
+            )
+            .route(
+                "/api/session/ses_deadline",
+                axum::routing::get(move || {
+                    let directory = observed_directory.clone();
+                    async move {
+                        Json(json!({ "data": {
+                            "id": "ses_deadline", "location": { "directory": directory }
+                        }}))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_deadline/interrupt",
+                axum::routing::post(move || {
+                    observed_stops.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::NO_CONTENT }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, executor).await.unwrap() });
+        let (_, app) = prepare(
+            serde_json::from_value(json!({
+                "execution_mode": "trusted-account", "listen": "127.0.0.1:0",
+                "token": "synthetic-coordinator-token-32-characters",
+                "state_directory": temporary.path().join("state"),
+                "projects": { "demo": {
+                    "directory": directory, "executor_url": origin,
+                    "executor_password": "synthetic-password"
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        app.gate
+            .lock()
+            .unwrap()
+            .acquire_run(
+                &directory,
+                "demo",
+                "ses_deadline",
+                now_ms().unwrap() - 900_001,
+            )
+            .unwrap();
+        expire(&app).await.unwrap();
+        expire(&app).await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        let state = app.gate.lock().unwrap().inspect(&directory).unwrap();
+        assert_eq!(state["blocked"], true);
+        assert_eq!(
+            state["run"]["reason"],
+            "interrupt_acknowledged_stop_unverified"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn refuses_implicit_trust_remote_origins_and_shared_configuration() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let base = json!({
+            "execution_mode": "trusted-account",
+            "listen": "127.0.0.1:0",
+            "token": "synthetic-coordinator-token-32-characters",
+            "state_directory": temporary.path().join("state"),
+            "projects": { "demo": {
+                "directory": project,
+                "executor_url": "http://127.0.0.1:49999",
+                "executor_password": "synthetic-password"
+            }}
+        });
+        for (pointer, value) in [
+            ("/execution_mode", "auto"),
+            ("/listen", "0.0.0.0:49998"),
+            ("/token", "short"),
+            ("/projects/demo/executor_url", "http://example.test"),
+            ("/projects/demo/executor_url", "http://127.0.0.1:49999/path"),
+            (
+                "/projects/demo/executor_url",
+                "http://user:password@127.0.0.1:49999",
+            ),
+        ] {
+            let mut config = base.clone();
+            *config.pointer_mut(pointer).unwrap() = json!(value);
+            assert!(
+                prepare(serde_json::from_value(config).unwrap()).is_err(),
+                "{pointer}"
+            );
+        }
+        let path = temporary.path().join("config.json");
+        fs::write(&path, base.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(&path).is_err());
+        assert!(prepare(serde_json::from_value(base).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_credentials_and_unlisted_execution_routes() {
+        let mut headers = HeaderMap::new();
+        headers.append("authorization", "Bearer synthetic".parse().unwrap());
+        headers.append("authorization", "Bearer synthetic".parse().unwrap());
+        assert!(!authenticated(&headers, "synthetic"));
+        for path in [
+            "/api/shell",
+            "/autocal/release",
+            "/autocal/recover",
+            "/api/session/id/release",
+            "/api/session/id/command",
+            "/api/session/id/permission",
+            "/api/session/a%2fb/prompt",
+        ] {
+            assert!(operation(&Method::POST, path).is_err(), "{path}");
+        }
+        assert!(operation(&Method::DELETE, "/api/session/id").is_err());
+    }
+
+    #[test]
+    fn caller_profile_or_stop_assertions_cannot_enable_recovery() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("non-vcs-workspace");
+        fs::create_dir(&directory).unwrap();
+        let base = json!({
+            "execution_mode": "trusted-account",
+            "listen": "127.0.0.1:0",
+            "token": "synthetic-coordinator-token-32-characters",
+            "state_directory": temporary.path().join("state"),
+            "projects": { "demo": {
+                "directory": directory,
+                "executor_url": "http://127.0.0.1:49999",
+                "executor_password": "synthetic-password"
+            }}
+        });
+        for (field, value) in [
+            ("execution_profile", json!("sealed-marker-no-spawn")),
+            ("stopped", json!(true)),
+            (
+                "stop_proof",
+                json!({ "pid": 12345, "generation": "claimed" }),
+            ),
+        ] {
+            let mut config = base.clone();
+            config["projects"]["demo"][field] = value;
+            assert!(serde_json::from_value::<Config>(config).is_err());
+        }
+        // The non-VCS feasibility fixture is not silently admitted as a repository.
+        assert!(prepare(serde_json::from_value(base).unwrap()).is_err());
+    }
+}

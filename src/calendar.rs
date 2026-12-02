@@ -1,0 +1,452 @@
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+pub(crate) type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Event {
+    pub id: String,
+    #[serde(default)]
+    pub etag: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub start: EventTime,
+    #[serde(default)]
+    pub organizer: Identity,
+    #[serde(default)]
+    pub creator: Identity,
+    #[serde(default)]
+    pub attendees: Vec<Value>,
+    #[serde(default)]
+    pub private_copy: bool,
+    #[serde(default = "default_type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub extended_properties: Properties,
+}
+
+fn default_type() -> String {
+    "default".into()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventTime {
+    pub date_time: Option<String>,
+    pub date: Option<String>,
+    pub time_zone: Option<String>,
+}
+
+impl EventTime {
+    pub(crate) fn milliseconds(&self) -> Result<i64> {
+        if self.date.is_some() {
+            return Err("all_day_unsupported".into());
+        }
+        let value = self.date_time.as_ref().ok_or("missing_start")?;
+        if let Ok(date) = DateTime::parse_from_rfc3339(value) {
+            return Ok(date.timestamp_millis());
+        }
+        let zone: chrono_tz::Tz = self
+            .time_zone
+            .as_ref()
+            .ok_or("start_requires_offset_or_timezone")?
+            .parse()
+            .map_err(|_| "invalid_timezone")?;
+        let local = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
+            .map_err(|_| "invalid_start")?;
+        zone.from_local_datetime(&local)
+            .single()
+            .map(|date| date.timestamp_millis())
+            .ok_or_else(|| "ambiguous_or_nonexistent_local_start".into())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Identity {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default, rename = "self")]
+    pub is_self: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Properties {
+    #[serde(default)]
+    pub private: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Page {
+    #[serde(default)]
+    pub items: Vec<Event>,
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct AccessRule {
+    pub role: String,
+    pub scope: AccessScope,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct AccessScope {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PatchError {
+    Conflict,
+    Rejected(u16),
+    Unknown,
+}
+
+pub(crate) trait Calendar {
+    async fn access(&self) -> Result<Vec<AccessRule>>;
+    async fn list(&self, lower_ms: i64, upper_ms: i64, page: Option<&str>) -> Result<Page>;
+    async fn get(&self, id: &str) -> Result<Event>;
+    async fn claim(
+        &self,
+        event: &Event,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError>;
+    async fn result(
+        &self,
+        _event: &Event,
+        _description: &str,
+        _properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        Err(PatchError::Rejected(501))
+    }
+}
+
+pub(crate) struct GoogleCalendar {
+    client: reqwest::Client,
+    base: reqwest::Url,
+    calendar: String,
+    token: String,
+}
+
+impl GoogleCalendar {
+    pub(crate) async fn insert_acceptance(&self, event: &Value) -> Result<Event> {
+        if event["extendedProperties"]["private"]["autocal.acceptance"] != "non-executing" {
+            return Err("only_nonexecuting_acceptance_insert_supported".into());
+        }
+        serde_json::from_value(
+            self.json(
+                self.client
+                    .post(self.url(&["events"])?)
+                    .query(&[("sendUpdates", "none")])
+                    .json(event),
+            )
+            .await?,
+        )
+        .map_err(|_| "acceptance_insert_response_unknown_no_retry".into())
+    }
+    pub(crate) fn new(calendar: String, token: String) -> Result<Self> {
+        if token.trim().is_empty() || token.len() > 16_384 || token.contains(['\r', '\n']) {
+            return Err("invalid_access_token".into());
+        }
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|_| "calendar_client_unavailable")?,
+            base: reqwest::Url::parse("https://www.googleapis.com/calendar/v3/").unwrap(),
+            calendar,
+            token,
+        })
+    }
+
+    fn url(&self, suffix: &[&str]) -> Result<reqwest::Url> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "invalid_calendar_origin")?
+            .pop_if_empty()
+            .extend(["calendars", &self.calendar])
+            .extend(suffix);
+        Ok(url)
+    }
+
+    async fn json(&self, request: reqwest::RequestBuilder) -> Result<Value> {
+        let mut response = request
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|_| "calendar_response_unknown")?;
+        if !response.status().is_success() {
+            return Err(format!("calendar_http_{}", response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "calendar_body_unknown")?
+        {
+            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err("calendar_response_too_large".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "invalid_calendar_json".into())
+    }
+}
+
+fn timestamp(ms: i64) -> Result<String> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .ok_or_else(|| "timestamp_out_of_range".into())
+}
+
+impl Calendar for GoogleCalendar {
+    async fn result(
+        &self,
+        event: &Event,
+        description: &str,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        let response = self
+            .client
+            .patch(
+                self.url(&["events", &event.id])
+                    .map_err(|_| PatchError::Unknown)?,
+            )
+            .bearer_auth(&self.token)
+            .header(reqwest::header::IF_MATCH, &event.etag)
+            .query(&[("sendUpdates", "none")])
+            .json(&json!({"description":description, "extendedProperties":{"private":properties}}))
+            .send()
+            .await
+            .map_err(|_| PatchError::Unknown)?;
+        match response.status().as_u16() {
+            200..=299 => Ok(()),
+            412 => Err(PatchError::Conflict),
+            code @ (400 | 401 | 403 | 404 | 410 | 429) => Err(PatchError::Rejected(code)),
+            _ => Err(PatchError::Unknown),
+        }
+    }
+    async fn access(&self) -> Result<Vec<AccessRule>> {
+        let mut rules = Vec::new();
+        let mut page: Option<String> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let mut request = self
+                .client
+                .get(self.url(&["acl"])?)
+                .query(&[("maxResults", "250")]);
+            if let Some(page) = &page {
+                request = request.query(&[("pageToken", page)]);
+            }
+            let result = self.json(request).await?;
+            let items: Vec<AccessRule> = serde_json::from_value(result["items"].clone())
+                .map_err(|_| "invalid_acl_response")?;
+            rules.extend(items);
+            page = result["nextPageToken"].as_str().map(str::to_owned);
+            match &page {
+                None => return Ok(rules),
+                Some(token) if !seen.insert(token.clone()) || seen.len() > 1000 => {
+                    return Err("invalid_acl_pagination".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn list(&self, lower_ms: i64, upper_ms: i64, page: Option<&str>) -> Result<Page> {
+        let mut request = self.client.get(self.url(&["events"])?).query(&[
+            ("singleEvents", "true"),
+            ("showDeleted", "true"),
+            ("maxResults", "2500"),
+            ("timeMin", &timestamp(lower_ms)?),
+            ("timeMax", &timestamp(upper_ms)?),
+        ]);
+        if let Some(page) = page {
+            request = request.query(&[("pageToken", page)]);
+        }
+        // Time-window discovery deliberately never supplies a syncToken.
+        serde_json::from_value(self.json(request).await?).map_err(|_| "invalid_events_page".into())
+    }
+
+    async fn get(&self, id: &str) -> Result<Event> {
+        let event: Event = serde_json::from_value(
+            self.json(self.client.get(self.url(&["events", id])?))
+                .await?,
+        )
+        .map_err(|_| "invalid_event_response")?;
+        if event.id != id || event.etag.is_empty() {
+            return Err("event_identity_or_etag_mismatch".into());
+        }
+        Ok(event)
+    }
+
+    async fn claim(
+        &self,
+        event: &Event,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        let response = self
+            .client
+            .patch(
+                self.url(&["events", &event.id])
+                    .map_err(|_| PatchError::Unknown)?,
+            )
+            .bearer_auth(&self.token)
+            .header(reqwest::header::IF_MATCH, &event.etag)
+            .query(&[("sendUpdates", "none")])
+            .json(&json!({"extendedProperties": {"private": properties}}))
+            .send()
+            .await
+            .map_err(|_| PatchError::Unknown)?;
+        match response.status().as_u16() {
+            200..=299 => Ok(()),
+            412 => Err(PatchError::Conflict),
+            code @ (400 | 401 | 403 | 404 | 410 | 429) => Err(PatchError::Rejected(code)),
+            _ => Err(PatchError::Unknown),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_dst_and_all_day_are_not_confused() {
+        let time = |value: &str| EventTime {
+            date_time: Some(value.into()),
+            date: None,
+            time_zone: Some("America/New_York".into()),
+        };
+        assert_eq!(
+            time("2026-03-08T03:30:00").milliseconds().unwrap(),
+            time("2026-03-08T07:30:00Z").milliseconds().unwrap()
+        );
+        assert!(time("2026-03-08T02:30:00").milliseconds().is_err());
+        assert!(time("2026-11-01T01:30:00").milliseconds().is_err());
+        assert!(
+            EventTime {
+                date: Some("2026-01-01".into()),
+                ..EventTime::default()
+            }
+            .milliseconds()
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_contract_uses_overlap_query_etag_instance_patch_and_no_ambiguous_retry() {
+        use axum::Router;
+        use axum::body::{Body, to_bytes};
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use std::sync::{Arc, Mutex};
+
+        type Requests = Arc<Mutex<Vec<(String, String, Value)>>>;
+        async fn handler(State(requests): State<Requests>, request: Request) -> Response {
+            assert_eq!(
+                request.headers()["authorization"],
+                "Bearer synthetic-access-token"
+            );
+            let method = request.method().to_string();
+            let uri = request.uri().to_string();
+            let etag = request
+                .headers()
+                .get("if-match")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let body = to_bytes(request.into_body(), 65536).await.unwrap();
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            requests
+                .lock()
+                .unwrap()
+                .push((method.clone(), uri.clone(), body));
+            let result = if method == "PATCH" {
+                assert_eq!(etag.as_deref(), Some("\"event-version\""));
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::empty())
+                    .unwrap();
+            } else if uri.contains("/acl") {
+                json!({"items": [{"role":"owner","scope":{"type":"user","value":"owner@example.com"}}]})
+            } else if uri.contains("/events/instance") {
+                json!({"id":"instance", "etag":"\"event-version\""})
+            } else {
+                json!({"items": [], "nextPageToken": "page-two"})
+            };
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(result.to_string()))
+                .unwrap()
+        }
+        let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().fallback(handler).with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut client = GoogleCalendar::new(
+            "calendar/id@example.com".into(),
+            "synthetic-access-token".into(),
+        )
+        .unwrap();
+        client.base = reqwest::Url::parse(&format!("http://{address}/calendar/v3/")).unwrap();
+        assert_eq!(client.access().await.unwrap().len(), 1);
+        assert_eq!(
+            client
+                .list(0, 60_000, Some("page-one"))
+                .await
+                .unwrap()
+                .next_page_token
+                .as_deref(),
+            Some("page-two")
+        );
+        let event = client.get("instance").await.unwrap();
+        assert!(matches!(
+            client
+                .claim(
+                    &event,
+                    BTreeMap::from([("autocal.run_id".into(), "run".into())])
+                )
+                .await,
+            Err(PatchError::Unknown)
+        ));
+        let observed = requests.lock().unwrap().clone();
+        assert_eq!(observed.len(), 4);
+        assert!(observed[1].1.contains("calendar%2Fid@example.com"));
+        let query = reqwest::Url::parse(&format!("http://localhost{}", observed[1].1))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(query["singleEvents"], "true");
+        assert_eq!(query["showDeleted"], "true");
+        assert_eq!(query["timeMin"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(query["timeMax"], "1970-01-01T00:01:00.000Z");
+        assert_eq!(query["pageToken"], "page-one");
+        assert!(!query.contains_key("syncToken"));
+        assert!(observed[3].1.ends_with("/events/instance?sendUpdates=none"));
+        assert_eq!(
+            observed[3].2,
+            json!({"extendedProperties":{"private":{"autocal.run_id":"run"}}})
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}

@@ -1,0 +1,553 @@
+use super::*;
+use crate::calendar::{AccessScope, EventTime, Identity, Page};
+use crate::config::Verification;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+const NOW: i64 = 1_800_000_000_000;
+
+#[test]
+fn acceptance_scope_cannot_be_removed_or_changed_on_restart() {
+    let (_root, mut config, ledger) = fixture();
+    drop(ledger);
+    config.acceptance_window = Some(crate::window::Window {
+        approval_directory: config.state_directory.clone(),
+        nonce: "a".repeat(32),
+        event_ids: vec!["one".into(), "two".into()],
+        execution_event: "one".into(),
+        project: "demo".into(),
+    });
+    assert!(
+        matches!(Ledger::open(&config),Err(reason) if reason=="acceptance_scope_cannot_change_for_existing_state")
+    );
+    let mut scoped = event("one", NOW);
+    assert!(validate(&config, &scoped).is_err());
+    scoped
+        .extended_properties
+        .private
+        .insert("autocal.a9_nonce".into(), "a".repeat(32));
+    assert!(validate(&config, &scoped).is_ok());
+    scoped.id = "two".into();
+    assert!(
+        matches!(validate(&config,&scoped),Err(reason) if reason=="acceptance_report_only_event")
+    );
+    scoped.id = "unrelated".into();
+    assert!(validate(&config, &scoped).is_err());
+}
+
+#[test]
+fn explicitly_marked_acceptance_event_cannot_execute_even_with_valid_project_and_source() {
+    let (_root, config, _ledger) = fixture();
+    let mut event = event("acceptance", NOW);
+    assert!(validate(&config, &event).is_ok());
+    event
+        .extended_properties
+        .private
+        .insert("autocal.acceptance".into(), "non-executing".into());
+    assert!(
+        matches!(validate(&config,&event),Err(reason) if reason=="acceptance_events_are_never_executable")
+    );
+}
+
+#[test]
+fn calendar_self_owner_requires_a_separate_approved_writer() {
+    let (_root, config, _ledger) = fixture();
+    let self_owner = AccessRule {
+        role: "owner".into(),
+        scope: AccessScope {
+            kind: "user".into(),
+            value: Some(config.calendar_id.clone()),
+        },
+    };
+    assert!(access_allowed(&config, std::slice::from_ref(&self_owner)).is_err());
+    let human = AccessRule {
+        role: "owner".into(),
+        scope: AccessScope {
+            kind: "user".into(),
+            value: Some(config.allowed_writers[0].clone()),
+        },
+    };
+    assert!(access_allowed(&config, &[self_owner.clone(), human.clone()]).is_ok());
+    let foreign = AccessRule {
+        scope: AccessScope {
+            kind: "user".into(),
+            value: Some("foreign@example.com".into()),
+        },
+        ..self_owner.clone()
+    };
+    assert!(access_allowed(&config, &[self_owner, human, foreign]).is_err());
+}
+
+fn event(id: &str, start: i64) -> Event {
+    Event {
+        id: id.into(),
+        etag: "\"v1\"".into(),
+        status: "confirmed".into(),
+        summary: "[demo] Test configured checks".into(),
+        description: "Run the checks".into(),
+        start: EventTime {
+            date_time: Some(
+                chrono::DateTime::from_timestamp_millis(start)
+                    .unwrap()
+                    .to_rfc3339(),
+            ),
+            ..Default::default()
+        },
+        organizer: Identity {
+            email: "tasks@example.com".into(),
+            is_self: true,
+        },
+        creator: Identity {
+            email: "owner@example.com".into(),
+            is_self: false,
+        },
+        event_type: "default".into(),
+        ..Default::default()
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, Config, Ledger) {
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--quiet"])
+            .arg(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut config = Config {
+        oauth: None,
+        service: None,
+        acceptance_window: None,
+        handoff_regression: None,
+        execution_mode: "trusted-account".into(),
+        calendar_id: "tasks@example.com".into(),
+        claimant: "test-machine".into(),
+        state_directory: root.path().join("state"),
+        allowed_writers: vec!["owner@example.com".into()],
+        projects: BTreeMap::from([(
+            "demo".into(),
+            Project {
+                covered_instructions: vec![],
+                executor: None,
+                directory: repository.clone(),
+                verification_version: "v1".into(),
+                verification: vec![Verification {
+                    program: "/usr/bin/true".into(),
+                    args: vec![],
+                    directory: repository,
+                    expected_exit: 0,
+                    artifacts: vec![],
+                }],
+            },
+        )]),
+    };
+    config.validate().unwrap();
+    let ledger = Ledger::open(&config).unwrap();
+    (root, config, ledger)
+}
+
+struct Fake {
+    events: RefCell<Vec<Event>>,
+    listed: RefCell<Vec<Event>>,
+    queries: RefCell<Vec<(i64, i64, Option<String>)>>,
+    patches: Cell<usize>,
+    mode: Cell<u8>,
+    fail_page: Cell<bool>,
+    fail_get: Cell<bool>,
+    unapproved_writer: Cell<bool>,
+}
+
+impl Fake {
+    fn new(events: Vec<Event>) -> Self {
+        Self {
+            listed: RefCell::new(events.clone()),
+            events: RefCell::new(events),
+            queries: RefCell::default(),
+            patches: Cell::new(0),
+            mode: Cell::new(0),
+            fail_page: Cell::new(false),
+            fail_get: Cell::new(false),
+            unapproved_writer: Cell::new(false),
+        }
+    }
+}
+
+impl Calendar for Fake {
+    async fn access(&self) -> Result<Vec<AccessRule>> {
+        Ok(vec![AccessRule {
+            role: "owner".into(),
+            scope: AccessScope {
+                kind: "user".into(),
+                value: Some(
+                    if self.unapproved_writer.get() {
+                        "outsider@example.com"
+                    } else {
+                        "owner@example.com"
+                    }
+                    .into(),
+                ),
+            },
+        }])
+    }
+
+    async fn list(&self, lower: i64, upper: i64, page: Option<&str>) -> Result<Page> {
+        self.queries
+            .borrow_mut()
+            .push((lower, upper, page.map(str::to_owned)));
+        let index = page
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(0);
+        if index > 0 && self.fail_page.get() {
+            return Err("synthetic_page_failure".into());
+        }
+        let listed = self.listed.borrow();
+        Ok(Page {
+            items: listed.get(index).cloned().into_iter().collect(),
+            next_page_token: (index + 1 < listed.len()).then(|| (index + 1).to_string()),
+        })
+    }
+
+    async fn get(&self, id: &str) -> Result<Event> {
+        if self.fail_get.get() {
+            return Err("synthetic_unknown_read".into());
+        }
+        self.events
+            .borrow()
+            .iter()
+            .find(|event| event.id == id)
+            .cloned()
+            .ok_or_else(|| "missing".into())
+    }
+
+    async fn claim(
+        &self,
+        event: &Event,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        self.patches.set(self.patches.get() + 1);
+        match self.mode.get() {
+            1 => return Err(PatchError::Conflict),
+            2 => return Err(PatchError::Rejected(403)),
+            3 => {
+                self.fail_get.set(true);
+                return Err(PatchError::Unknown);
+            }
+            _ => {}
+        }
+        let mut events = self.events.borrow_mut();
+        let server = events
+            .iter_mut()
+            .find(|server| server.id == event.id)
+            .unwrap();
+        assert_eq!(server.etag, event.etag);
+        server.extended_properties.private = properties;
+        server.etag = "\"v2\"".into();
+        if self.mode.get() == 5 {
+            server.description = "edited after conditional patch".into();
+        }
+        if self.mode.get() == 6 {
+            self.fail_get.set(true);
+            return Err(PatchError::Unknown);
+        }
+        if self.mode.get() == 4 {
+            Err(PatchError::Unknown)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_claim_user_or_config_changes_never_clear_review_or_repatch() {
+    for mode in [5, 6] {
+        let (_root, mut config, ledger) = fixture();
+        let fake = Fake::new(vec![event("original", NOW)]);
+        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        fake.mode.set(mode);
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+            .await
+            .unwrap();
+        assert_eq!(phase(&ledger, &config, "original"), "NEEDS_REVIEW");
+        fake.fail_get.set(false);
+        if mode == 6 {
+            config
+                .projects
+                .get_mut("demo")
+                .unwrap()
+                .verification_version = "v2".into();
+        }
+        drop(ledger);
+        let ledger = Ledger::open(&config).unwrap();
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+            .await
+            .unwrap();
+        assert_eq!(phase(&ledger, &config, "original"), "NEEDS_REVIEW");
+        assert_eq!(fake.patches.get(), 1);
+    }
+}
+
+fn phase(ledger: &Ledger, config: &Config, id: &str) -> String {
+    ledger.report(&config.calendar_id).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["event_id"] == id)
+        .unwrap()["phase"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[tokio::test]
+async fn pagination_restart_boundaries_overlap_and_long_event_filter() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![
+        event("due", NOW),
+        event("boundary", NOW - LATE_MS),
+        event("future", NOW + 1000),
+        event("old_long", NOW - LATE_MS - 1),
+    ]);
+    fake.fail_page.set(true);
+    assert!(discover(&fake, &config, &ledger, NOW).await.is_err());
+    assert_eq!(ledger.progress(&config.calendar_id).unwrap(), None);
+    drop(ledger);
+    let ledger = Ledger::open(&config).unwrap();
+    fake.fail_page.set(false);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.report(&config.calendar_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(phase(&ledger, &config, "due"), "CLAIMED");
+    assert_eq!(phase(&ledger, &config, "boundary"), "CLAIMED");
+    assert_eq!(
+        fake.queries.borrow()[0],
+        (NOW - LATE_MS - 1000, NOW + 1000, None)
+    );
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(fake.patches.get(), 2);
+}
+
+#[tokio::test]
+async fn waking_preserves_unscanned_history_and_discovers_late_created_events() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    let after_sleep = NOW + 45 * 60 * 1000;
+    let events = vec![
+        event("during_sleep", NOW + 1000),
+        event("late_created", after_sleep - 5 * 60 * 1000),
+    ];
+    *fake.events.borrow_mut() = events.clone();
+    *fake.listed.borrow_mut() = events;
+    discover(&fake, &config, &ledger, after_sleep)
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "during_sleep"), "MISSED");
+    claim_candidates(&fake, &config, &ledger, || Ok(after_sleep))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "late_created"), "CLAIMED");
+    assert_eq!(fake.queries.borrow()[1].0, NOW - 1000);
+}
+
+#[tokio::test]
+async fn multiday_backlog_segments_and_recurring_instance_ids_remain_independent() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    fake.queries.borrow_mut().clear();
+    let later = NOW + 3 * SEGMENT_MS;
+    let mut cancelled = event("series_cancelled_instance", later);
+    cancelled.status = "cancelled".into();
+    let events = vec![
+        event("series_old_instance", NOW + 1000),
+        event("series_due_instance", later),
+        cancelled,
+    ];
+    *fake.events.borrow_mut() = events.clone();
+    *fake.listed.borrow_mut() = events;
+    discover(&fake, &config, &ledger, later).await.unwrap();
+    let bounds: Vec<_> = fake
+        .queries
+        .borrow()
+        .iter()
+        .filter(|(_, _, page)| page.is_none())
+        .map(|(lower, upper, _)| (*lower, *upper))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (NOW - 1000, NOW + SEGMENT_MS + 1000),
+            (NOW + SEGMENT_MS - 1000, NOW + 2 * SEGMENT_MS + 1000),
+            (NOW + 2 * SEGMENT_MS - 1000, later + 1000),
+        ]
+    );
+    claim_candidates(&fake, &config, &ledger, || Ok(later))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "series_old_instance"), "MISSED");
+    assert_eq!(phase(&ledger, &config, "series_due_instance"), "CLAIMED");
+    assert_eq!(
+        phase(&ledger, &config, "series_cancelled_instance"),
+        "CANCELLED"
+    );
+    assert_eq!(fake.patches.get(), 1);
+}
+
+#[tokio::test]
+async fn lost_claim_response_is_verified_but_ambiguous_intent_is_never_repatched() {
+    for mode in [3, 4] {
+        let (_root, config, ledger) = fixture();
+        let fake = Fake::new(vec![event("original", NOW)]);
+        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        fake.mode.set(mode);
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+            .await
+            .unwrap();
+        assert_eq!(
+            phase(&ledger, &config, "original"),
+            if mode == 3 { "NEEDS_REVIEW" } else { "CLAIMED" }
+        );
+        drop(ledger);
+        let ledger = Ledger::open(&config).unwrap();
+        fake.fail_get.set(false);
+        fake.mode.set(0);
+        discover(&fake, &config, &ledger, NOW + 1).await.unwrap();
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+            .await
+            .unwrap();
+        assert_eq!(fake.patches.get(), 1);
+    }
+}
+
+#[tokio::test]
+async fn etag_conflict_and_unwritable_calendar_never_claim_and_user_edits_are_refreshed() {
+    for mode in [1, 2] {
+        let (_root, config, ledger) = fixture();
+        let fake = Fake::new(vec![event("original", NOW)]);
+        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        fake.mode.set(mode);
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+            .await
+            .unwrap();
+        assert_eq!(phase(&ledger, &config, "original"), "CANDIDATE");
+        fake.events.borrow_mut()[0].description =
+            format!("New user instruction\n{REPORT_START}old result{REPORT_END}");
+        fake.events.borrow_mut()[0]
+            .extended_properties
+            .private
+            .insert("user.key".into(), "preserved".into());
+        fake.mode.set(0);
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+            .await
+            .unwrap();
+        assert_eq!(phase(&ledger, &config, "original"), "CLAIMED");
+        assert_eq!(
+            fake.events.borrow()[0].extended_properties.private["user.key"],
+            "preserved"
+        );
+        let snapshot: String = ledger
+            .gate
+            .connection()
+            .query_row("SELECT snapshot FROM event_instances", [], |row| row.get(0))
+            .unwrap();
+        assert!(snapshot.contains("New user instruction"));
+        assert!(!snapshot.contains("old result"));
+    }
+}
+
+#[tokio::test]
+async fn reread_blocks_reschedule_cancellation_queue_expiry_and_foreign_claim() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![
+        event("reschedule", NOW),
+        event("cancel", NOW),
+        event("expiry", NOW - LATE_MS),
+        event("foreign", NOW),
+    ]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    {
+        let mut events = fake.events.borrow_mut();
+        events[0].start = event("unused", NOW + 60_000).start;
+        events[1].status = "cancelled".into();
+        events[3]
+            .extended_properties
+            .private
+            .insert("autocal.run_id".into(), "foreign".into());
+    }
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "reschedule"), "CANDIDATE");
+    assert_eq!(phase(&ledger, &config, "cancel"), "REJECTED");
+    assert_eq!(phase(&ledger, &config, "expiry"), "MISSED");
+    assert_eq!(phase(&ledger, &config, "foreign"), "BLOCKED");
+    assert_eq!(fake.patches.get(), 0);
+}
+
+#[tokio::test]
+async fn source_acl_and_invalid_inputs_fail_closed_with_visible_records() {
+    let (_root, config, ledger) = fixture();
+    let mut events = vec![
+        event("valid", NOW),
+        event("invite", NOW),
+        event("allday", NOW),
+        event("unknown", NOW),
+    ];
+    events[1].organizer.is_self = false;
+    events[2].start = EventTime {
+        date: Some("2027-01-15".into()),
+        ..Default::default()
+    };
+    events[3].summary = "[/outside] task".into();
+    let fake = Fake::new(events);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    fake.unapproved_writer.set(true);
+    assert!(
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.patches.get(), 0);
+    for id in ["invite", "allday", "unknown"] {
+        assert_eq!(phase(&ledger, &config, id), "REJECTED");
+    }
+}
+
+#[tokio::test]
+async fn durable_intent_write_failure_prevents_network_mutation_and_live_state_is_separate() {
+    let (_root, config, ledger) = fixture();
+    ledger.bind_transport("synthetic-local").unwrap();
+    assert!(ledger.bind_transport("google-calendar-v3").is_err());
+    let fake = Fake::new(vec![event("original", NOW)]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_intent BEFORE UPDATE ON event_instances
+         WHEN NEW.phase='CLAIMING' BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+        )
+        .unwrap();
+    assert!(
+        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.patches.get(), 0);
+    assert_eq!(phase(&ledger, &config, "original"), "CANDIDATE");
+}
