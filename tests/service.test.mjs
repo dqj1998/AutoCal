@@ -1,0 +1,382 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createHash } from "node:crypto";
+import {restoreDefaultUpdates} from "../scripts/a9-filter-restore.mjs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { createServer } from "node:net";
+import { createServer as createHTTPServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+test("A9 filter restoration requires both pollers stopped and never acknowledges returned updates",async()=>{
+  const calls=[];
+  const api=async(method,body)=>{calls.push({method,body});return[{update_id:123,message:{text:"must remain pending"}}];};
+  await assert.rejects(restoreDefaultUpdates(api,{originalStopped:false,testStopped:true}));
+  assert.equal(calls.length,0);
+  const result=await restoreDefaultUpdates(api,{originalStopped:true,testStopped:true});
+  assert.deepEqual(calls,[{method:"getUpdates",body:{timeout:0,limit:1,allowed_updates:[]}}]);
+  assert.equal(result.updates_acknowledged,0);assert.equal(result.returned_unacknowledged,1);
+});
+async function port() {
+  const server = createServer(); server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const value = server.address().port; await new Promise((resolve) => server.close(resolve)); return value;
+}
+async function wait(check, timeout = 20_000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    const value = await check(); if (value) return value;
+    await sleep(100);
+  }
+  assert.fail("condition timed out");
+}
+function privateJSON(path, value) { writeFileSync(path, JSON.stringify(value), { mode: 0o600 }); }
+async function fixture() {
+  mkdirSync(join(root, "target"), { recursive: true });
+  const directory = mkdtempSync(join(root, "target/service-")); chmodSync(directory, 0o700);
+  const repo = join(directory, "repo"); mkdirSync(repo);
+  const git = (...args) => { const r = spawnSync("/usr/bin/git", ["-C", repo, ...args], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); };
+  git("init", "--quiet"); git("config", "user.email", "fixture@example.com"); git("config", "user.name", "Fixture");
+  writeFileSync(join(repo, "tracked"), "baseline\n"); git("add", "tracked"); git("commit", "--quiet", "-m", "baseline");
+  const executor = join(directory, "executor.mjs");
+  writeFileSync(executor, `#!${process.execPath}\nimport ${JSON.stringify(new URL("./service-executor.mjs", import.meta.url).href)};\n`, { mode: 0o700 });
+  const listen = await port(); const backend = await port();
+  const config = {
+    execution_mode: "trusted-account", calendar_id: "tasks@example.com", claimant: "fixture",
+    state_directory: join(directory, "state"), allowed_writers: ["writer@example.com"],
+    service: { listen: `127.0.0.1:${listen}`, token: "fixture-gateway-authentication-token-123456", scan_seconds: 1, retention_days: 30,
+      telegram: { token_file: join(directory, "MUST_NOT_READ_TELEGRAM_TOKEN"), recipient: "12345" } },
+    projects: { demo: {
+      directory: repo, verification_version: "v1", covered_instructions: [
+        "Synthetic verification\nfixture success", "Synthetic verification\nfixture slow", "Second verification\nfixture success",
+      ],
+      verification: [{ program: "/usr/bin/true", args: [], directory: repo, expected_exit: 0, artifacts: [] }],
+      executor: { url: `http://127.0.0.1:${backend}`, password: "synthetic-only",
+        model: { providerID: "fixture", id: "deterministic" }, permissions: [{ action: "*", resource: "*", effect: "deny" }],
+        supervisor: { executable: executor, runtime_directory: join(directory, "runtime"), mcp_servers: [] } }
+    } },
+  };
+  privateJSON(join(directory, "config.json"), config);
+  const event = (id, description) => ({ id, etag: '"v1"', status: "confirmed", summary: "[demo] Synthetic verification",
+    description, start: { dateTime: new Date(Date.now() - 1000).toISOString() },
+    organizer: { email: config.calendar_id, self: true }, creator: { email: "writer@example.com" } });
+  const calendar = { access: [{ role: "owner", scope: { type: "user", value: "writer@example.com" } }], events: [] };
+  const setEvents = (events) => { calendar.events = events; privateJSON(join(directory, "calendar.json"), calendar); };
+  setEvents([]);
+  let child; let log = "";
+  const start = async () => {
+    child = spawn(join(root, "target/debug/autocal"), ["serve-fixture", join(directory, "config.json"), directory], { stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.on("data", (chunk) => log += chunk); child.stderr.on("data", (chunk) => log += chunk);
+    await wait(async () => {
+      assert.equal(child.exitCode, null, log);
+      try { return (await request("/autocal/readiness")).ok; } catch { return false; }
+    });
+  };
+  const stop = async () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit"); child.kill("SIGTERM"); await exited;
+      assert.equal(child.exitCode, 0, log);
+    }
+  };
+  const request = (path, options = {}) => fetch(`http://127.0.0.1:${listen}${path}`, {
+    ...options, headers: { authorization: `Bearer ${config.service.token}`, "x-autocal-project": "demo", "content-type": "application/json" },
+  });
+  const query = (sql) => {
+    const database = new DatabaseSync(join(config.state_directory, "gate.sqlite"), { readOnly: true });
+    try { return database.prepare(sql).all(); } finally { database.close(); }
+  };
+  return { directory, repo, config, event, setEvents, start, stop, request, query, log: () => log,
+    close: async () => { await stop(); rmSync(directory, { recursive: true, force: true }); } };
+}
+
+test("registered idle projects stay dormant; only the event's project launches and stops", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    const other = join(f.directory, "other");
+    const cloned = spawnSync("/usr/bin/git", ["clone", "--quiet", "--local", f.repo, other]);
+    assert.equal(cloned.status, 0);
+    const settings = structuredClone(f.config.projects.demo);
+    settings.directory = other;
+    settings.verification[0].directory = other;
+    settings.executor.url = `http://127.0.0.1:${await port()}`;
+    settings.executor.supervisor.runtime_directory = join(f.directory, "other-runtime");
+    f.config.projects.other = settings;
+    privateJSON(join(f.directory, "config.json"), f.config);
+    await f.start();
+    const ready = await (await f.request("/autocal/readiness")).json();
+    assert.equal(ready.executor_running, false);
+    assert.equal(ready.executor_version, null);
+    assert.equal(f.query("SELECT COUNT(*) AS n FROM supervisor_generations")[0].n, 0);
+    f.setEvents([f.event("targeted", "fixture success")]);
+    await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL").length === 1);
+    const generations = f.query("SELECT repository,phase FROM supervisor_generations");
+    assert.ok(generations.length > 0);
+    assert.ok(generations.every(row => row.repository === f.repo && row.phase === "STOPPED"));
+    assert.equal((await (await f.request("/autocal/readiness")).json()).executor_running, false);
+  } finally { await f.close(); }
+});
+
+test("Calendar claim → shared supervisor → actual controlled check → durable independent delivery → same-session continuation", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.setEvents([f.event("first", "fixture success")]); await f.start();
+    const result = await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result);
+    const parsed = JSON.parse(result);
+    assert.equal(parsed.status, "SUCCEEDED", f.log());
+    assert.equal(parsed.checks[0].exit, 0); assert.match(parsed.checks[0].tool_call_id, /^msg_/);
+    assert.equal(parsed.stop_verified, true);
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase!='DELIVERED'").length === 0);
+    const event = JSON.parse(readFileSync(join(f.directory, "calendar.json"))).events[0];
+    assert.match(event.description, /^fixture success\n/);
+    assert.equal(event.extendedProperties.private["autocal.state"], "SUCCEEDED");
+    const delivery = JSON.parse(readFileSync(join(f.directory, "telegram", `${parsed.run_id}-0.json`)));
+    assert.match(delivery.payload.text, new RegExp(parsed.session_id));
+    assert.match(delivery.payload.text, /\/projects demo/);
+    assert.equal(f.query("SELECT run_id FROM completed_runs")[0].run_id, parsed.run_id);
+    await f.stop(); await f.start();
+    assert.equal((await (await f.request(`/api/session/${parsed.session_id}`)).json()).data.id, parsed.session_id);
+    writeFileSync(join(f.repo, "manual-dirty-file"), "must preserve");
+    if (process.env.AUTOCAL_M0_BOT_CONTROLLER) {
+      const { AutoCalController } = await import(pathToFileURL(process.env.AUTOCAL_M0_BOT_CONTROLLER));
+      const controller = new AutoCalController({
+        coordinatorUrl: `http://${f.config.service.listen}`, coordinatorToken: f.config.service.token,
+        projects: ["demo"], locale: "en", readOnly: false,
+      }, { project: "demo" }, async () => {});
+      await controller.preflight();
+      assert.match(await controller.handle(`/sessions ${parsed.session_id}`), new RegExp(parsed.session_id));
+      assert.match(await controller.handle("manual continuation"), /^Submission acknowledged/);
+    } else {
+      assert.equal((await f.request(`/api/session/${parsed.session_id}/prompt`, { method: "POST", body: JSON.stringify({ text: "manual continuation" }) })).status, 200);
+    }
+    await wait(async () => !(await (await f.request("/autocal/repository")).json()).blocked);
+    const persisted = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(persisted.prompts, 2, "one automatic task plus one manual continuation, never a replay");
+    assert.equal(persisted.shells, 1);
+    const manual=persisted.sessions[0].messages.filter(message=>message.type==="user").at(-1).text;
+    assert.match(manual,/AutoCal handoff evidence/);
+    assert.match(manual,/"status":"SUCCEEDED"/);
+    assert.match(manual,/"exit":0/);
+    assert.match(manual,/User message:\nmanual continuation$/);
+    assert.ok(!manual.includes(parsed.checks[0].command),"raw shell commands are not forwarded as handoff evidence");
+    assert.equal(f.query("SELECT result FROM scheduled_runs")[0].result, result, "manual continuation cannot rewrite automatic result");
+    const cli = spawnSync(join(root, "target/debug/autocal"), ["runs", "show", parsed.run_id, "--config", join(f.directory, "config.json")], { encoding: "utf8" });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(JSON.parse(cli.stdout).deliveries.length, 2);
+    assert.ok(!cli.stdout.includes("synthetic-only"), "inspection must not expose executor secrets");
+  } finally { await f.close(); }
+});
+
+test("A9 fences discovery, one automatic role and one exact original-session human role across restart", {timeout:60_000}, async()=>{
+  const f=await fixture();
+  const hash=(text)=>createHash("sha256").update(text).digest("hex");
+  const nonce="a".repeat(32), text="exact user continuation";
+  const allowance=join(f.directory,"allowance");mkdirSync(allowance,{mode:0o700});
+  const model="openrouter/deepseek/deepseek-v4.1-flash-1017";
+  try {
+    f.config.projects.demo.executor.model={providerID:"openrouter",id:"deepseek/deepseek-v4.1-flash-1017"};
+    f.config.acceptance_window={approval_directory:allowance,nonce,event_ids:["first","rejected"],execution_event:"first",project:"demo"};
+    privateJSON(join(allowance,"approval.json"),{
+      protocol:"autocal-a9-bounded-v1",additional_tasks:2,maximum_new_events:2,
+      roles:["automatic","human-continuation"],model,nonce,event_ids:["first","rejected"],
+      execution_event:"first",project:"demo",calendar_id:f.config.calendar_id,project_directory:f.repo,
+      instruction_sha256:hash("Synthetic verification\nfixture success"),human_prompt_sha256:hash(text),expires_at_ms:Date.now()+120_000,
+    });
+    privateJSON(join(f.directory,"config.json"),f.config);
+    const first=f.event("first","fixture success"),rejected=f.event("rejected","not executable");
+    for (const event of [first,rejected]) event.extendedProperties={private:{"autocal.a9_nonce":nonce}};
+    rejected.summary="[unregistered] Rejection only";
+    f.setEvents([first,rejected,f.event("unrelated","fixture success")]);
+    await f.start();
+    const result=JSON.parse(await wait(()=>f.query("SELECT s.result FROM scheduled_runs s JOIN event_instances e ON e.run_id=s.run_id WHERE e.event_id='first' AND s.result IS NOT NULL")[0]?.result));
+    assert.equal(result.status,"SUCCEEDED",f.log());
+    await wait(()=>f.query("SELECT * FROM delivery_outbox WHERE phase NOT IN ('DELIVERED','NOT_CLAIMED')").length===0);
+    assert.equal(f.query("SELECT * FROM scheduled_runs WHERE session IS NOT NULL").length,1);
+    assert.equal(f.query("SELECT * FROM acceptance_exclusions WHERE event_id='unrelated'").length,1);
+    assert.equal(f.query("SELECT * FROM event_instances WHERE event_id='unrelated'").length,0);
+    assert.equal(f.query("SELECT phase FROM event_instances WHERE event_id='rejected'")[0].phase,"REJECTED");
+    const automatic=JSON.parse(readFileSync(join(allowance,"automatic.json")));
+    assert.equal(automatic.session_id,result.session_id);
+    const prompt=()=>f.request(`/api/session/${result.session_id}/prompt`,{method:"POST",body:JSON.stringify({text})});
+    assert.equal((await prompt()).status,403,"no Bot reservation means no human submission");
+    privateJSON(join(allowance,"human.json"),{role:"human-continuation",model,nonce,project:"demo",session_id:result.session_id,prompt_sha256:hash(text)});
+    assert.equal((await prompt()).status,200);
+    await wait(async()=>!(await (await f.request("/autocal/repository")).json()).blocked);
+    await f.stop();
+    const immutable=f.query("SELECT run_id,result FROM scheduled_runs ORDER BY run_id");
+    const outboxes=f.query("SELECT * FROM delivery_outbox ORDER BY run_id,channel,part");
+    f.config.service.manual_only=true;
+    privateJSON(join(f.directory,"config.json"),f.config);
+    f.setEvents([f.event("must-not-scan","fixture success")]);
+    await f.start();
+    await sleep(1200);
+    assert.deepEqual(f.query("SELECT run_id,result FROM scheduled_runs ORDER BY run_id"),immutable);
+    assert.deepEqual(f.query("SELECT * FROM delivery_outbox ORDER BY run_id,channel,part"),outboxes);
+    assert.equal(f.query("SELECT * FROM acceptance_exclusions WHERE event_id='must-not-scan'").length,0);
+    assert.equal((await prompt()).status,403,"restarting cannot admit a third task");
+    assert.equal(JSON.parse(readFileSync(join(f.directory,"runtime/data/synthetic-service.json"))).prompts,2);
+  }finally{await f.close();}
+});
+
+test("configured check failure is FAILED; missing required image is UNVERIFIED", { timeout: 60_000 }, async () => {
+  for (const [program, artifacts, expected] of [
+    ["/usr/bin/false", [], "FAILED"],
+    ["/usr/bin/true", [{ kind: "png", minimum: 1 }], "UNVERIFIED"],
+  ]) {
+    const f = await fixture();
+    try {
+      Object.assign(f.config.projects.demo.verification[0], { program, artifacts });
+      privateJSON(join(f.directory, "config.json"), f.config);
+      f.setEvents([f.event("check", "fixture success")]); await f.start();
+      const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+      assert.equal(result.status, expected); assert.equal(result.stop_verified, true);
+    } finally { await f.close(); }
+  }
+});
+
+test("registered screenshot is decoded, frozen and delivered separately from the summary", { timeout: 40_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.config.projects.demo.covered_instructions.push("Synthetic verification\nfixture image");
+    f.config.projects.demo.verification[0].artifacts = [{ kind: "png", minimum: 1 }];
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents([f.event("image", "fixture image")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "SUCCEEDED"); assert.equal(result.artifacts.length, 1);
+    assert.equal(result.artifacts[0].width, 2); assert.equal(result.artifacts[0].height, 1);
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase!='DELIVERED'").length === 0);
+    const photo = JSON.parse(readFileSync(join(f.directory, "telegram", `${result.run_id}-1.json`)));
+    assert.equal(photo.method, "sendPhoto");
+    assert.equal(photo.payload.images[0].sha256, result.artifacts[0].sha256);
+    const frozen = join(f.config.state_directory, "artifacts", result.run_id, "frozen", "000.png");
+    const bytes = readFileSync(frozen);
+    writeFileSync(join(f.config.state_directory, "artifacts", result.run_id, "incoming", "screen.png"), "later continuation changed incoming");
+    assert.deepEqual(readFileSync(frozen), bytes);
+    assert.deepEqual(f.query("SELECT channel,part FROM delivery_outbox ORDER BY channel,part").map((r) => [r.channel, r.part]),
+      [["calendar", 0], ["telegram", 0], ["telegram", 1]]);
+  } finally { await f.close(); }
+});
+
+test("discovery continues during execution and two alias-routed tasks retain separate original sessions", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.config.projects.alias = structuredClone(f.config.projects.demo);
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents([f.event("first", "fixture slow")]); await f.start();
+    await wait(() => f.query("SELECT phase FROM event_instances WHERE event_id='first'")[0]?.phase === "EXECUTING");
+    const calendar = JSON.parse(readFileSync(join(f.directory, "calendar.json")));
+    const second = f.event("second", "fixture success"); second.summary = "[alias] Second verification";
+    calendar.events.push(second);
+    privateJSON(join(f.directory, "calendar.json"), calendar);
+    await wait(() => f.query("SELECT event_id FROM event_instances WHERE event_id='second'").length === 1, 1500);
+    const results = await wait(() => {
+      const rows = f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL");
+      return rows.length === 2 ? rows.map((r) => JSON.parse(r.result)) : null;
+    });
+    assert.deepEqual(results.map((r) => r.status), ["SUCCEEDED", "SUCCEEDED"]);
+    assert.notEqual(results[0].session_id, results[1].session_id);
+    assert.equal(results[1].project, "alias");
+    const state = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(state.prompts, 2); assert.equal(state.shells, 2);
+  } finally { await f.close(); }
+});
+
+test("real locked OpenCode executes the entire automatic path against a local deterministic provider", {
+  timeout: 90_000, skip: !process.env.AUTOCAL_REAL_OPENCODE,
+}, async () => {
+  const f = await fixture();
+  const model = "autocal-offline-fullchain";
+  let requests = 0;
+  let handoffRequest;
+  const provider = createHTTPServer(async (request, response) => {
+    let text = ""; for await (const chunk of request) text += chunk;
+    assert.equal(request.url, "/api/v1/chat/completions");
+    assert.equal(JSON.parse(text).model, model);
+    if(text.includes("AutoCal handoff evidence"))handoffRequest=JSON.parse(text);
+    requests++;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [delta, finish] of [[{ role: "assistant", content: "Deterministic local fixture finished; run registered verification independently." }, null], [{}, "stop"]]) {
+      response.write(`data: ${JSON.stringify({ id: "synthetic", object: "chat.completion.chunk", created: 1, model,
+        choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  provider.listen(0, "127.0.0.1"); await once(provider, "listening");
+  try {
+    f.config.projects.demo.executor.supervisor.executable = process.env.AUTOCAL_REAL_OPENCODE;
+    f.config.projects.demo.verification[0].program="/usr/bin/printf";
+    f.config.projects.demo.verification[0].args=["autocal-independent-shell-marker\\n"];
+    f.config.projects.demo.executor.model = { providerID: "openrouter", id: model };
+    privateJSON(join(f.directory, "config.json"), f.config);
+    for (const name of ["runtime", "runtime/config", "runtime/config/opencode"]) mkdirSync(join(f.directory, name), { mode: 0o700 });
+    privateJSON(join(f.directory, "runtime/config/opencode/opencode.json"), {
+      model: `openrouter/${model}`, small_model: `openrouter/${model}`, enabled_providers: ["openrouter"],
+      provider: { openrouter: { options: { apiKey: "synthetic-no-credential", baseURL: `http://127.0.0.1:${provider.address().port}/api/v1` },
+        models: { [model]: { name: model, limit: { context: 1048576, output: 1024 } } } } },
+      permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    });
+    f.setEvents([f.event("real-local", "fixture success")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result, 50_000));
+    assert.equal(result.status, "SUCCEEDED", `${JSON.stringify(result)}\n${f.log()}`);
+    assert.equal(result.checks[0].exit, 0); assert.match(result.checks[0].tool_call_id, /^msg_/);
+    assert.equal(result.stop_verified, true); assert.ok(requests > 0);
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase!='DELIVERED'").length === 0);
+    await f.stop(); await f.start();
+    assert.equal((await (await f.request(`/api/session/${result.session_id}`)).json()).data.id, result.session_id);
+    assert.equal(f.query("SELECT COUNT(*) AS count FROM scheduled_runs")[0].count, 1);
+    const unchanged=f.query("SELECT result FROM scheduled_runs")[0].result;
+    assert.equal((await f.request(`/api/session/${result.session_id}/prompt`,{
+      method:"POST",body:JSON.stringify({text:"Which registered checks actually ran?"}),
+    })).status,200);
+    await wait(()=>handoffRequest);
+    const visible=JSON.stringify(handoffRequest.messages);
+    assert.ok(visible.includes("AutoCal handoff evidence")&&visible.includes("SUCCEEDED"));
+    assert.ok(visible.includes(result.checks[0].tool_call_id),"actual provider request receives verified external shell evidence");
+    assert.ok(!visible.includes("autocal-independent-shell-marker"),"shell-only output is not model-visible conversation context");
+    await wait(()=>f.query("SELECT count(*) n FROM completed_runs")[0].n===2,30_000);
+    assert.equal(f.query("SELECT result FROM scheduled_runs")[0].result,unchanged);
+  } finally {
+    await f.close();
+    provider.closeAllConnections();
+    await new Promise((resolve) => provider.close(resolve));
+  }
+});
+
+test("dirty automatic admission refuses without prompt, preserves files, and still delivers a rejection", { timeout: 40_000 }, async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(join(f.repo, "untracked"), "preserve");
+    f.setEvents([f.event("dirty", "fixture success")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "REJECTED"); assert.equal(result.session_id, null);
+    assert.match(result.reason, /dirty_worktree/);
+    assert.equal(readFileSync(join(f.repo, "untracked"), "utf8"), "preserve");
+    assert.equal(existsSync(join(f.directory, "runtime/data/synthetic-service.json")), false);
+  } finally { await f.close(); }
+});
+
+test("free text outside exact configured coverage is UNVERIFIED, not model-declared success", { timeout: 40_000 }, async () => {
+  const f = await fixture();
+  try {
+    const event = f.event("uncovered", "fixture success");
+    event.summary = "[demo] Also guarantee an uncheckable visual requirement";
+    f.setEvents([event]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "UNVERIFIED"); assert.equal(result.checks.length, 1); assert.equal(result.stop_verified, true);
+  } finally { await f.close(); }
+});
+
+test("delivery-lost prompt is never resent, keeps the repository blocked, and has visible NEEDS_REVIEW", { timeout: 40_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.setEvents([f.event("unknown", "fixture lost response")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "NEEDS_REVIEW"); assert.equal(result.stop_verified, false);
+    await sleep(1200);
+    assert.equal((await (await f.request("/autocal/repository")).json()).blocked, true);
+    assert.equal(JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json"))).prompts, 1);
+  } finally { await f.close(); }
+});

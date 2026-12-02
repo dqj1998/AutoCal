@@ -1,0 +1,727 @@
+use super::*;
+use crate::calendar::Calendar;
+use crate::discovery::Instruction;
+use rusqlite::{OptionalExtension, params};
+
+fn failed(reason: &'static str) -> Fault {
+    Fault(StatusCode::SERVICE_UNAVAILABLE, reason)
+}
+
+async fn save(
+    app: &App,
+    run: &str,
+    phase: &str,
+    evidence: &Value,
+) -> std::result::Result<(), Fault> {
+    let (run, phase, evidence) = (run.to_owned(), phase.to_owned(), evidence.to_string());
+    with_gate(app, move |gate| {
+        let tx = gate
+            .connection()
+            .unchecked_transaction()
+            .map_err(|_| storage_fault())?;
+        tx.execute(
+            "UPDATE scheduled_runs SET evidence=?2,updated_ms=?3 WHERE run_id=?1",
+            params![run, evidence, now_ms()?],
+        )
+        .map_err(|_| storage_fault())?;
+        tx.execute(
+            "UPDATE event_instances SET phase=?2 WHERE run_id=?1",
+            params![run, phase],
+        )
+        .map_err(|_| storage_fault())?;
+        tx.commit().map_err(|_| storage_fault())
+    })
+    .await
+}
+
+async fn finish(app: &App, run: &str, result: Value) -> std::result::Result<(), Fault> {
+    let config = app.schedule.clone().ok_or_else(storage_fault)?;
+    let run = run.to_owned();
+    with_gate(app, move |gate| {
+        crate::outbox::finish(gate, &config, &run, &result, now_ms()?).map_err(|_| storage_fault())
+    })
+    .await
+}
+
+async fn generation(app: &App, project: &Project) -> std::result::Result<String, Fault> {
+    Ok(app
+        .supervisors
+        .lock()
+        .map_err(|_| storage_fault())?
+        .get(&project.directory)
+        .ok_or_else(storage_fault)?
+        .generation()
+        .to_owned())
+}
+
+pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
+    let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
+    if crate::ops::free_space(&config.state_directory).map_err(|_| storage_fault())?
+        < 256 * 1024 * 1024
+    {
+        return Err(failed("disk_below_256_mib_new_execution_paused"));
+    }
+    let candidate=with_gate(app,|gate|{
+        let busy:bool=gate.connection().query_row("SELECT EXISTS(SELECT 1 FROM repository_leases)",[],|r|r.get(0)).map_err(|_|storage_fault())?;
+        if busy { return Ok(None); }
+        gate.connection().query_row(
+            "SELECT e.run_id,e.event_id,e.snapshot FROM event_instances e
+             WHERE e.phase='CLAIMED' AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=e.run_id) ORDER BY e.rowid LIMIT 1",
+            [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+            .optional().map_err(|_|storage_fault())
+    }).await?;
+    let Some((run, event_id, snapshot)) = candidate else {
+        return Ok(());
+    };
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
+    let instruction: Instruction =
+        serde_json::from_value(snapshot["instruction"].clone()).map_err(|_| storage_fault())?;
+    let project = app
+        .projects
+        .get(&instruction.project)
+        .ok_or_else(storage_fault)?;
+    let settings = config
+        .projects
+        .get(&instruction.project)
+        .ok_or_else(storage_fault)?;
+    if let Some(window) = &config.acceptance_window {
+        window
+            .instruction_allowed(
+                &event_id,
+                &format!(
+                    "{}\n{}",
+                    instruction.summary.trim(),
+                    instruction.text.trim()
+                ),
+            )
+            .map_err(|_| failed("acceptance_automatic_scope_denied"))?;
+    }
+    let (_, info) = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await?;
+    check_info(app, project, &info)?;
+    let source = crate::scheduler::Source::connect(config, app.fixture.as_deref())
+        .await
+        .map_err(|_| failed("calendar_preflight_failed"))?;
+    crate::discovery::access_allowed(
+        config,
+        &source
+            .access()
+            .await
+            .map_err(|_| failed("calendar_acl_unavailable"))?,
+    )
+    .map_err(|_| failed("calendar_acl_changed"))?;
+    let event = source
+        .get(&event_id)
+        .await
+        .map_err(|_| failed("calendar_recheck_unavailable"))?;
+    let current = crate::discovery::validate(config, &event);
+    let age = now_ms()?.saturating_sub(instruction.start_ms);
+    let unchanged = current.is_ok_and(|(value, project)| {
+        value == instruction
+            && serde_json::to_value(project).is_ok_and(|p| p == snapshot["verification"])
+    });
+    let own = event.extended_properties.private.get("autocal.run_id") == Some(&run)
+        && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant)
+        && event
+            .extended_properties
+            .private
+            .get("autocal.state")
+            .map(String::as_str)
+            == Some("CLAIMED");
+    if !unchanged || !own || !(0..=1_800_000).contains(&age) {
+        let run = run.clone();
+        return with_gate(app, move |gate| {
+            gate.connection()
+                .execute(
+                    "UPDATE event_instances SET phase=?2,reason=?3 WHERE run_id=?1",
+                    params![
+                        run,
+                        if age > 1_800_000 {
+                            "MISSED"
+                        } else {
+                            "REJECTED"
+                        },
+                        if age > 1_800_000 {
+                            "expired_before_dispatch"
+                        } else {
+                            "claimed_event_changed_before_dispatch"
+                        }
+                    ],
+                )
+                .map_err(|_| storage_fault())?;
+            Ok(())
+        })
+        .await;
+    }
+    let (repository, alias, id) = (
+        project.directory.clone(),
+        instruction.project.clone(),
+        run.clone(),
+    );
+    let gen_id = generation(app, project).await?;
+    let admitted=with_gate(app,move|gate|{
+        if !matches!(gate.acquire_scheduled(&repository,&alias,&id,now_ms()?).map_err(|_|storage_fault())?,Admission::Acquired(_)) { return Ok(false); }
+        // A crash between acquisition and binding retains the lease; never re-admit the event.
+        gate.bind_generation(&gen_id,&repository).map_err(|_|storage_fault())?;
+        let tx=gate.connection().unchecked_transaction().map_err(|_|storage_fault())?;
+        tx.execute("INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES(?1,?2,?2)",params![id,now_ms()?]).map_err(|_|storage_fault())?;
+        tx.execute("UPDATE event_instances SET phase='PREPARING',reason='repository_lease_acquired' WHERE run_id=?1",[id]).map_err(|_|storage_fault())?;
+        tx.commit().map_err(|_|storage_fault())?;
+        Ok(true)
+    }).await?;
+    if !admitted {
+        return Ok(());
+    }
+    let repository = project.directory.clone();
+    let git = tokio::task::spawn_blocking(move || {
+        if !crate::git::clean(&repository)? {
+            return Err("dirty_worktree_automatic_execution_refused".into());
+        }
+        crate::git::head(&repository)
+    })
+    .await
+    .map_err(|_| storage_fault())?;
+    let head = match git {
+        Ok(head) => head,
+        Err(reason) => {
+            let result = json!({"run_id":run,"status":"REJECTED","reason":reason,"session_id":null,
+                "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null});
+            let mut evidence = json!({"pending_result":result});
+            save(app, &run, "STOPPING", &evidence).await?;
+            rotate(app, project, None, true).await?;
+            evidence["pending_result"]["stop_verified"] = json!(true);
+            return finish(app, &run, evidence["pending_result"].clone()).await;
+        }
+    };
+    let root = config.state_directory.join("artifacts");
+    supervisor::private_directory(&root).map_err(|_| storage_fault())?;
+    let run_directory = root.join(&run);
+    supervisor::private_directory(&run_directory).map_err(|_| storage_fault())?;
+    supervisor::private_directory(&run_directory.join("incoming")).map_err(|_| storage_fault())?;
+    let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
+        "verification_version":settings.verification_version,
+        "coverage":settings.covered_instructions.iter().any(|text|text.trim()==format!("{}\n{}",instruction.summary,instruction.text))});
+    save(app, &run, "PREPARING", &evidence).await?;
+    let executor = settings.executor.as_ref().ok_or_else(storage_fault)?;
+    let body = json!({"title":format!("AutoCal {run}"),"location":{"directory":project.directory},
+        "model":executor.model,"permissions":executor.permissions});
+    let created = upstream(
+        app,
+        project,
+        Method::POST,
+        "/api/session",
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    let session = match created
+        .and_then(|(_, bytes)| json_response(&bytes))
+        .and_then(|v| {
+            if v["data"]["location"]["directory"].as_str() != project.directory.to_str() {
+                return Err(failed("created_session_directory_mismatch"));
+            }
+            v["data"]["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+                .ok_or_else(|| failed("created_session_id_missing"))
+        }) {
+        Ok(session) => session,
+        Err(_) => {
+            return uncertain(
+                app,
+                &run,
+                &instruction.project,
+                None,
+                "session_creation_unknown_no_retry",
+                &evidence,
+            )
+            .await;
+        }
+    };
+    let (id, session_id, repository, head) = (
+        run.clone(),
+        session.clone(),
+        project.directory.clone(),
+        head.clone(),
+    );
+    with_gate(app, move |gate| {
+        let tx = gate
+            .connection()
+            .unchecked_transaction()
+            .map_err(|_| storage_fault())?;
+        tx.execute(
+            "UPDATE scheduled_runs SET session=?2,before_head=?3 WHERE run_id=?1",
+            params![id, session_id, head],
+        )
+        .map_err(|_| storage_fault())?;
+        tx.execute(
+            "UPDATE coordinator_runs SET session=?2 WHERE run_id=?1",
+            params![id, session_id],
+        )
+        .map_err(|_| storage_fault())?;
+        tx.execute(
+            "INSERT INTO known_sessions VALUES(?1,?2,?3)",
+            params![session_id, repository.to_str(), id],
+        )
+        .map_err(|_| storage_fault())?;
+        tx.commit().map_err(|_| storage_fault())
+    })
+    .await?;
+    // Recheck immediately before the single prompt; session creation may have taken time.
+    let fresh = source.get(&event_id).await;
+    if !fresh.is_ok_and(|event| {
+        crate::discovery::validate(config, &event).is_ok_and(|(value, _)| value == instruction)
+            && event.extended_properties.private.get("autocal.run_id") == Some(&run)
+            && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant)
+            && event
+                .extended_properties
+                .private
+                .get("autocal.state")
+                .map(String::as_str)
+                == Some("CLAIMED")
+    }) || !(0..=1_800_000).contains(&now_ms()?.saturating_sub(instruction.start_ms))
+    {
+        return stop_with_result(
+            app,
+            project,
+            &run,
+            &session,
+            &instruction.project,
+            ("REJECTED", "calendar_changed_during_preparation"),
+            &mut evidence,
+        )
+        .await;
+    }
+    if let Some(window) = &config.acceptance_window {
+        window
+            .automatic(
+                &event_id,
+                &run,
+                &session,
+                &format!(
+                    "{}\n{}",
+                    instruction.summary.trim(),
+                    instruction.text.trim()
+                ),
+            )
+            .map_err(|_| failed("acceptance_automatic_slot_unavailable"))?;
+    }
+    evidence["prompt_intent_ms"] = json!(now_ms()?);
+    save(app, &run, "DISPATCHING", &evidence).await?;
+    let text = format!(
+        "AutoCal run {run}. Work only on this registered project. Do not daemonize or leave background work. Do not send notifications or calendar requests. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
+        instruction.summary,
+        instruction.text,
+        run_directory.join("incoming").display()
+    );
+    let submitted = upstream(
+        app,
+        project,
+        Method::POST,
+        &format!("/api/session/{session}/prompt"),
+        Bytes::from(json!({"text":text,"delivery":"queue"}).to_string()),
+    )
+    .await;
+    let inbox = match submitted
+        .and_then(|(_, bytes)| json_response(&bytes))
+        .and_then(|v| {
+            v["data"]["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+                .ok_or_else(|| failed("submission_identity_missing"))
+        }) {
+        Ok(inbox) => inbox,
+        Err(_) => {
+            return uncertain(
+                app,
+                &run,
+                &instruction.project,
+                Some(&session),
+                "submission_delivery_unknown_no_retry",
+                &evidence,
+            )
+            .await;
+        }
+    };
+    let gen_id = generation(app, project).await?;
+    with_gate(app, move |gate| {
+        gate.generation_submission(&gen_id, &inbox)
+            .map_err(|_| storage_fault())
+    })
+    .await?;
+    save(app, &run, "EXECUTING", &evidence).await
+}
+
+async fn uncertain(
+    app: &App,
+    run: &str,
+    project: &str,
+    session: Option<&str>,
+    reason: &str,
+    evidence: &Value,
+) -> std::result::Result<(), Fault> {
+    let result = json!({"run_id":run,"project":project,"session_id":session,"status":"NEEDS_REVIEW","reason":reason,
+        "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null});
+    finish(app, run, result).await
+}
+
+async fn stop_with_result(
+    app: &App,
+    project: &Project,
+    run: &str,
+    session: &str,
+    alias: &str,
+    outcome: (&str, &str),
+    evidence: &mut Value,
+) -> std::result::Result<(), Fault> {
+    let (status, reason) = outcome;
+    evidence["pending_result"] = json!({"run_id":run,"project":alias,"session_id":session,"status":status,"reason":reason,
+        "stop_verified":false,"verification_version":evidence["verification_version"],
+        "checks":evidence["checks"],"artifacts":evidence.get("artifacts").cloned().unwrap_or(json!([])),
+        "git":evidence["git"],"usage":null});
+    save(app, run, "STOPPING", evidence).await?;
+    if rotate(app, project, Some(session), true).await.is_err() {
+        return uncertain(
+            app,
+            run,
+            alias,
+            Some(session),
+            "owned_stop_unverified_repository_blocked",
+            evidence,
+        )
+        .await;
+    }
+    evidence["pending_result"]["stop_verified"] = json!(true);
+    finish(app, run, evidence["pending_result"].clone()).await
+}
+
+pub(super) async fn reconcile(
+    app: &App,
+    project: &Project,
+    run: &crate::gate::Run,
+    inbox: Option<&str>,
+) -> std::result::Result<bool, Fault> {
+    let id = run.run_id.clone();
+    let record=with_gate(app,move|gate|{
+        gate.connection().query_row("SELECT s.evidence,s.result,e.snapshot,e.phase FROM scheduled_runs s JOIN event_instances e ON e.run_id=s.run_id WHERE s.run_id=?1",
+            [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
+            .optional().map_err(|_|storage_fault())
+    }).await?;
+    let Some((evidence, result, snapshot, phase)) = record else {
+        return Ok(false);
+    };
+    let mut evidence: Value = serde_json::from_str(&evidence).map_err(|_| storage_fault())?;
+    if result.is_some() {
+        if run.stop_requested {
+            let _ = rotate(
+                app,
+                project,
+                if run.session.is_empty() {
+                    None
+                } else {
+                    Some(&run.session)
+                },
+                true,
+            )
+            .await;
+        }
+        return Ok(true);
+    }
+    if run.session.is_empty() {
+        uncertain(
+            app,
+            &run.run_id,
+            &run.project,
+            None,
+            "preparation_interrupted_manual_review",
+            &evidence,
+        )
+        .await?;
+        return Ok(true);
+    }
+    if run.stop_requested {
+        stop_with_result(
+            app,
+            project,
+            &run.run_id,
+            &run.session,
+            &run.project,
+            ("FAILED", "deadline_or_interrupt_stop_confirmed"),
+            &mut evidence,
+        )
+        .await?;
+        return Ok(true);
+    }
+    let permission = data(
+        app,
+        project,
+        &format!("/api/session/{}/permission", run.session),
+    )
+    .await?;
+    if !array(&permission)?.is_empty() {
+        stop_with_result(
+            app,
+            project,
+            &run.run_id,
+            &run.session,
+            &run.project,
+            ("FAILED", "unattended_permission_request_denied"),
+            &mut evidence,
+        )
+        .await?;
+        return Ok(true);
+    }
+    let timeline = data(
+        app,
+        project,
+        &format!("/api/session/{}/message?order=desc&limit=100", run.session),
+    )
+    .await?;
+    let messages = array(&timeline)?;
+    if phase == "EXECUTING" {
+        let terminal = inbox
+            .and_then(|inbox| messages.iter().position(|m| m["id"] == inbox))
+            .and_then(|index| {
+                messages[..index].iter().find(|m| {
+                    m["type"] == "idle"
+                        && matches!(
+                            m["outcome"].as_str(),
+                            Some("succeeded" | "failed" | "interrupted")
+                        )
+                        && m["time"]["created"]
+                            .as_i64()
+                            .is_some_and(|t| t >= run.started_at_ms)
+                })
+            });
+        let Some(terminal) = terminal else {
+            return Ok(true);
+        };
+        evidence["model_outcome"] = terminal["outcome"].clone();
+        if terminal["outcome"] != "succeeded" {
+            stop_with_result(
+                app,
+                project,
+                &run.run_id,
+                &run.session,
+                &run.project,
+                ("FAILED", "executor_reported_failure"),
+                &mut evidence,
+            )
+            .await?;
+            return Ok(true);
+        }
+        let active = data(app, project, "/api/session/active").await?;
+        let shells = data(
+            app,
+            project,
+            &format!("/api/shell?{}", location_query(project)),
+        )
+        .await?;
+        let pending = data(app, project, &format!("/api/session/{}/inbox", run.session)).await?;
+        if !active.as_object().is_some_and(|v| v.is_empty())
+            || !array(&shells)?.is_empty()
+            || !array(&pending)?.is_empty()
+        {
+            return Ok(true);
+        }
+        save(app, &run.run_id, "VERIFYING", &evidence).await?;
+    } else if phase != "VERIFYING" {
+        // Durable dispatch/preparation intent never becomes a second submission after restart.
+        return Ok(true);
+    }
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
+    let checks: Vec<crate::config::Verification> =
+        serde_json::from_value(snapshot["verification"]["verification"].clone())
+            .map_err(|_| storage_fault())?;
+    if !evidence["active_check"].is_null() {
+        let active = &evidence["active_check"];
+        let completed = messages.iter().find(|message| {
+            message["type"] == "shell"
+                && message["command"] == active["command"]
+                && message["time"]["created"]
+                    .as_i64()
+                    .zip(active["at_ms"].as_i64())
+                    .is_some_and(|(a, b)| a >= b)
+                && message["status"] == "exited"
+                && message["exit"].is_i64()
+                && message["id"].as_str().is_some_and(alias_valid)
+        });
+        let Some(completed) = completed else {
+            return Ok(true);
+        };
+        let index = active["index"].as_u64().ok_or_else(storage_fault)? as usize;
+        let check = checks.get(index).ok_or_else(storage_fault)?;
+        let entry = json!({"program":check.program,"args":check.args,"directory":check.directory,
+            "expected_exit":check.expected_exit,"exit":completed["exit"],"tool_call_id":completed["id"],
+            "command":active["command"],"observed_ms":now_ms()?});
+        evidence["checks"]
+            .as_array_mut()
+            .ok_or_else(storage_fault)?
+            .push(entry);
+        evidence["active_check"] = Value::Null;
+        save(app, &run.run_id, "VERIFYING", &evidence).await?;
+    }
+    let completed = evidence["checks"].as_array().ok_or_else(storage_fault)?;
+    let failed_check = completed
+        .iter()
+        .any(|check| check["exit"] != check["expected_exit"]);
+    if !failed_check && completed.len() < checks.len() {
+        let index = completed.len();
+        let check = &checks[index];
+        let command = verification_command(check, &run.run_id, index)?;
+        evidence["active_check"] = json!({"index":index,"command":command,"at_ms":now_ms()?});
+        save(app, &run.run_id, "VERIFYING", &evidence).await?;
+        if upstream(
+            app,
+            project,
+            Method::POST,
+            &format!("/api/session/{}/shell", run.session),
+            Bytes::from(json!({"command":command}).to_string()),
+        )
+        .await
+        .is_err()
+        {
+            // Read-only timeline reconciliation continues; never resend an ambiguous shell.
+            evidence["verification_delivery_unknown"] = json!(true);
+            save(app, &run.run_id, "VERIFYING", &evidence).await?;
+        }
+        return Ok(true);
+    }
+    let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
+    let directory = config.state_directory.join("artifacts").join(&run.run_id);
+    let repository = project.directory.clone();
+    let before = evidence["before_head"]
+        .as_str()
+        .ok_or_else(storage_fault)?
+        .to_owned();
+    let captured = tokio::task::spawn_blocking(move || {
+        (
+            crate::artifact::freeze(&directory),
+            crate::git::statistics(&repository, &before),
+        )
+    })
+    .await
+    .map_err(|_| storage_fault())?;
+    let (images, artifact_valid) = match captured.0 {
+        Ok(images) => (images, true),
+        Err(_) => (vec![], false),
+    };
+    let git_valid = captured.1.is_ok();
+    evidence["git"] = captured.1.unwrap_or(Value::Null);
+    evidence["artifacts"] = serde_json::to_value(&images).map_err(|_| storage_fault())?;
+    let required = checks
+        .iter()
+        .flat_map(|c| &c.artifacts)
+        .map(|a| a.minimum as usize)
+        .sum::<usize>();
+    let (status, reason) = if failed_check {
+        ("FAILED", "configured_verification_failed")
+    } else if !artifact_valid || images.len() < required {
+        ("UNVERIFIED", "required_artifacts_missing_or_invalid")
+    } else if !git_valid {
+        ("UNVERIFIED", "git_statistics_unavailable")
+    } else if evidence["coverage"] != true {
+        ("UNVERIFIED", "free_text_requirements_not_fully_covered")
+    } else {
+        ("SUCCEEDED", "configured_requirements_verified")
+    };
+    stop_with_result(
+        app,
+        project,
+        &run.run_id,
+        &run.session,
+        &run.project,
+        (status, reason),
+        &mut evidence,
+    )
+    .await?;
+    Ok(true)
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(super) async fn fault(app: &App) -> std::result::Result<(), Fault> {
+    let Some(config) = app.schedule.clone() else {
+        return Ok(());
+    };
+    with_gate(app,move|gate|{
+        let rows=gate.connection().prepare(
+            "SELECT s.run_id,s.evidence,c.project,c.session,c.repository FROM scheduled_runs s
+             JOIN coordinator_runs c ON c.run_id=s.run_id WHERE s.result IS NULL")
+            .map_err(|_|storage_fault())?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))
+            .map_err(|_|storage_fault())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|storage_fault())?;
+        for (run,evidence,project,session,repository) in rows {
+            let mut evidence:Value=serde_json::from_str(&evidence).map_err(|_|storage_fault())?;
+            let now=now_ms()?;
+            if let Some(first)=evidence["reconcile_fault_ms"].as_i64() {
+                if now.saturating_sub(first)>=30_000 {
+                    gate.request_stop(Path::new(&repository),&session).map_err(|_|storage_fault())?;
+                    crate::outbox::finish(gate,&config,&run,&json!({
+                        "run_id":run,"project":project,"session_id":if session.is_empty(){Value::Null}else{json!(session)},
+                        "status":"NEEDS_REVIEW","reason":"reconciliation_unavailable_30_seconds_stop_unverified",
+                        "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null
+                    }),now).map_err(|_|storage_fault())?;
+                }
+            }else{
+                evidence["reconcile_fault_ms"]=json!(now);
+                gate.connection().execute("UPDATE scheduled_runs SET evidence=?2 WHERE run_id=?1",params![run,evidence.to_string()])
+                    .map_err(|_|storage_fault())?;
+            }
+        }
+        Ok(())
+    }).await
+}
+
+pub(super) async fn healthy(app: &App) -> std::result::Result<(), Fault> {
+    with_gate(app,|gate|{
+        gate.connection().execute("UPDATE scheduled_runs SET evidence=json_remove(evidence,'$.reconcile_fault_ms') WHERE result IS NULL AND json_type(evidence,'$.reconcile_fault_ms') IS NOT NULL",[])
+            .map_err(|_|storage_fault())?;
+        Ok(())
+    }).await
+}
+
+fn verification_command(
+    check: &crate::config::Verification,
+    run: &str,
+    index: usize,
+) -> std::result::Result<String, Fault> {
+    if !run.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(storage_fault());
+    }
+    let directory = check.directory.to_str().ok_or_else(storage_fault)?;
+    let program = check.program.to_str().ok_or_else(storage_fault)?;
+    let args = check
+        .args
+        .iter()
+        .map(|arg| quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
+        "cd {} && {} {} # autocal-{run}-{index}",
+        quote(directory),
+        quote(program),
+        args
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn verification_quotes_config_arguments_without_event_text() {
+        let check = crate::config::Verification {
+            program: "/usr/bin/printf".into(),
+            args: vec!["'; touch BAD; '".into()],
+            directory: "/a b".into(),
+            expected_exit: 0,
+            artifacts: vec![],
+        };
+        assert_eq!(
+            verification_command(&check, "a1", 0).unwrap(),
+            "cd '/a b' && '/usr/bin/printf' ''\\''; touch BAD; '\\''' # autocal-a1-0"
+        );
+    }
+}

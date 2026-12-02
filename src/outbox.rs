@@ -1,0 +1,782 @@
+use crate::artifact::Image;
+use crate::calendar::{Calendar, PatchError};
+use crate::config::{Config, Result};
+use crate::gate::Gate;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(crate) fn initialize(gate: &Gate) -> Result<()> {
+    gate.connection().execute_batch(
+        "CREATE TABLE IF NOT EXISTS scheduled_runs (
+          run_id TEXT PRIMARY KEY, session TEXT, before_head TEXT, evidence TEXT NOT NULL DEFAULT '{}',
+          result TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS delivery_outbox (
+          run_id TEXT NOT NULL, channel TEXT NOT NULL, part INTEGER NOT NULL,
+          phase TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_ms INTEGER NOT NULL DEFAULT 0,
+          payload TEXT NOT NULL, receipt TEXT, PRIMARY KEY(run_id,channel,part));
+         CREATE TABLE IF NOT EXISTS operation_audit (
+          id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, operator TEXT NOT NULL,
+          action TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL, at_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS rerun_links (
+          old_run TEXT NOT NULL, calendar_id TEXT NOT NULL, event_id TEXT NOT NULL,
+          PRIMARY KEY(calendar_id,event_id));
+         CREATE TABLE IF NOT EXISTS known_sessions (
+          session TEXT PRIMARY KEY, repository TEXT NOT NULL, run_id TEXT NOT NULL);"
+    ).map_err(|_| "outbox_schema_failed")?;
+    Ok(())
+}
+
+pub(crate) fn recover(gate: &Gate) -> Result<()> {
+    gate.connection().execute("UPDATE delivery_outbox SET phase='UNKNOWN',receipt='restart_after_delivery_intent' WHERE phase='SENDING'", [])
+        .map_err(|_| "outbox_recovery_failed")?;
+    Ok(())
+}
+
+pub(crate) fn parts(images: &[Image]) -> Vec<Value> {
+    let mut parts = Vec::new();
+    let mut photos = Vec::new();
+    for image in images {
+        if image.document {
+            parts.push(json!({"method":"sendDocument","images":[image]}));
+        } else {
+            photos.push(image);
+        }
+    }
+    for batch in photos.chunks(10) {
+        parts.push(json!({"method":if batch.len()==1 {"sendPhoto"} else {"sendMediaGroup"}, "images":batch}));
+    }
+    parts
+}
+
+pub(crate) fn summary(result: &Value) -> String {
+    let run = result["run_id"].as_str().unwrap_or("unavailable");
+    let project = result["project"].as_str().unwrap_or("unavailable");
+    let session = result["session_id"].as_str();
+    let handoff = match session {
+        Some(session) if result["stop_verified"] == true => format!(
+            "Session: {session}\nAfter stop verification, use the opt-in AutoCal Bot: /projects {project}, then /sessions {session}. Continue the same session; do not resend the Calendar task."
+        ),
+        Some(session) => format!(
+            "Session: {session}\nREAD ONLY: stop not verified; execution remains blocked. Inspect this session; do not resubmit."
+        ),
+        None => "Session: none; no session to take over.".into(),
+    };
+    let git = &result["git"];
+    format!(
+        "AutoCal {}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.\n{handoff}",
+        result["status"].as_str().unwrap_or("NEEDS_REVIEW"),
+        result["reason"].as_str().unwrap_or("unknown"),
+        result["checks"].as_array().map_or(0, Vec::len),
+        git["committed"]["files"],
+        git["worktree"]["files"],
+        git["untracked"]
+    )
+}
+
+pub(crate) fn finish(
+    gate: &Gate,
+    config: &Config,
+    run: &str,
+    result: &Value,
+    now: i64,
+) -> Result<()> {
+    let transaction = gate
+        .connection()
+        .unchecked_transaction()
+        .map_err(|_| "result_transaction_failed")?;
+    let (event, snapshot): (String, Option<String>) = transaction
+        .query_row(
+            "SELECT event_id,snapshot FROM event_instances WHERE run_id=?1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| "result_event_missing")?;
+    let rerun: Option<String> = transaction
+        .query_row(
+            "SELECT old_run FROM rerun_links WHERE calendar_id=?1 AND event_id=?2",
+            params![config.calendar_id, event],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "rerun_link_query_failed")?;
+    let mut result = result.clone();
+    result["rerun_of"] = json!(rerun);
+    let result = &result;
+    let existing: Option<String> = transaction
+        .query_row(
+            "SELECT result FROM scheduled_runs WHERE run_id=?1",
+            [run],
+            |row| row.get(0),
+        )
+        .map_err(|_| "result_run_missing")?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "UPDATE scheduled_runs SET result=?2,updated_ms=?3 WHERE run_id=?1",
+            params![run, result.to_string(), now],
+        )
+        .map_err(|_| "result_save_failed")?;
+    transaction
+        .execute(
+            "UPDATE event_instances SET phase=?2,reason=?3 WHERE run_id=?1",
+            params![
+                run,
+                result["status"].as_str().ok_or("result_status_missing")?,
+                result["reason"].as_str().ok_or("result_reason_missing")?
+            ],
+        )
+        .map_err(|_| "result_phase_failed")?;
+    let calendar_phase = if snapshot.is_some() {
+        "PENDING"
+    } else {
+        "NOT_CLAIMED"
+    };
+    transaction.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES (?1,'calendar',0,?2,?3)",
+        params![run,calendar_phase,json!({"event":event,"result":result,"summary":summary(result)}).to_string()])
+        .map_err(|_| "calendar_outbox_failed")?;
+    let telegram_phase = if config
+        .service
+        .as_ref()
+        .and_then(|s| s.telegram.as_ref())
+        .is_some()
+    {
+        "PENDING"
+    } else {
+        "DISABLED"
+    };
+    transaction.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES (?1,'telegram',0,?2,?3)",
+        params![run,telegram_phase,json!({"method":"sendMessage","text":summary(result)}).to_string()])
+        .map_err(|_| "telegram_outbox_failed")?;
+    let images: Vec<Image> =
+        serde_json::from_value(result["artifacts"].clone()).unwrap_or_default();
+    for (index, payload) in parts(&images).iter().enumerate() {
+        transaction.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES (?1,'telegram',?2,?3,?4)",
+            params![run,(index+1) as i64,telegram_phase,payload.to_string()]).map_err(|_| "telegram_parts_failed")?;
+    }
+    transaction
+        .commit()
+        .map_err(|_| "result_commit_failed".into())
+}
+
+pub(crate) fn merge_description(description: &str, report: &str) -> Result<String> {
+    const START: &str = "<!-- AutoCal:begin -->";
+    const END: &str = "<!-- AutoCal:end -->";
+    let block = format!("{START}\n{report}\n{END}");
+    if let Some((before, rest)) = description.split_once(START) {
+        let (_, after) = rest.split_once(END).ok_or("malformed_result_section")?;
+        if rest.contains(START) || after.contains(END) || after.contains(START) {
+            return Err("ambiguous_result_section".into());
+        }
+        Ok(format!("{before}{block}{after}"))
+    } else if description.contains(END) {
+        Err("malformed_result_section".into())
+    } else {
+        Ok(format!("{description}\n\n{block}"))
+    }
+}
+
+struct Delivery {
+    run: String,
+    channel: String,
+    part: i64,
+    phase: String,
+    attempts: i64,
+    payload: Value,
+}
+
+fn update(gate: &Gate, item: &Delivery, phase: &str, next: i64, receipt: &str) -> Result<()> {
+    gate.connection().execute(
+        "UPDATE delivery_outbox SET phase=?4,next_ms=?5,receipt=?6 WHERE run_id=?1 AND channel=?2 AND part=?3",
+        params![item.run,item.channel,item.part,phase,next,receipt]).map_err(|_| "delivery_state_failed")?;
+    Ok(())
+}
+
+fn retry(gate: &Gate, item: &Delivery, now: i64, delay: Option<i64>, reason: &str) -> Result<()> {
+    gate.connection().execute("UPDATE delivery_outbox SET attempts=max(attempts,?4) WHERE run_id=?1 AND channel=?2 AND part=?3",
+        params![item.run,item.channel,item.part,item.attempts]).map_err(|_|"delivery_attempts_failed")?;
+    let phase = if item.attempts >= 8 {
+        "FAILED"
+    } else {
+        "PENDING"
+    };
+    let seconds = delay
+        .unwrap_or((5_i64 << item.attempts.min(8)).min(900))
+        .max(1);
+    update(
+        gate,
+        item,
+        phase,
+        now.saturating_add(seconds.saturating_mul(1000)),
+        reason,
+    )
+}
+
+pub(crate) async fn drain(
+    gate: &Gate,
+    config: &Config,
+    calendar: &impl Calendar,
+    now: i64,
+    synthetic: Option<&Path>,
+) -> Result<()> {
+    let items = gate
+        .connection()
+        .prepare(
+            "SELECT run_id,channel,part,phase,attempts,payload FROM delivery_outbox
+         WHERE (phase='PENDING' OR (channel='calendar' AND phase='UNKNOWN')) AND next_ms<=?1
+         ORDER BY rowid LIMIT 20",
+        )
+        .map_err(|_| "outbox_query_failed")?
+        .query_map([now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|_| "outbox_query_failed")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| "outbox_query_failed")?;
+    for (run, channel, part, phase, attempts, payload) in items {
+        let item = Delivery {
+            run,
+            channel,
+            part,
+            phase,
+            attempts: attempts + 1,
+            payload: serde_json::from_str(&payload).map_err(|_| "outbox_payload_invalid")?,
+        };
+        if item.channel == "calendar" {
+            calendar_delivery(gate, config, calendar, &item, now).await?;
+        } else {
+            let prepared = prepare_telegram(config, &item);
+            let (method, form) = match prepared {
+                Ok(value) => value,
+                Err(_) => {
+                    update(gate, &item, "FAILED", 0, "invalid_or_changed_artifact")?;
+                    continue;
+                }
+            };
+            gate.connection().execute("UPDATE delivery_outbox SET phase='SENDING',attempts=attempts+1 WHERE run_id=?1 AND channel=?2 AND part=?3",
+                params![item.run,item.channel,item.part]).map_err(|_| "delivery_intent_failed")?;
+            if let Some(directory) = synthetic {
+                crate::auth::durable_json(
+                    &directory.join(format!("{}-{}.json", item.run, item.part)),
+                    &json!({"run_id":item.run,"part":item.part,"method":method,"payload":item.payload}),
+                )?;
+                update(
+                    gate,
+                    &item,
+                    "DELIVERED",
+                    0,
+                    "synthetic_transport_acknowledged",
+                )?;
+                continue;
+            }
+            let telegram = config
+                .service
+                .as_ref()
+                .and_then(|s| s.telegram.as_ref())
+                .ok_or("telegram_not_configured")?;
+            let token = match crate::config::private_file(&telegram.token_file).and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|_| "telegram_token_invalid".into())
+            }) {
+                Ok(token) => token,
+                Err(_) => {
+                    update(gate, &item, "FAILED", 0, "telegram_credential_unavailable")?;
+                    continue;
+                }
+            };
+            let token = token.trim();
+            if token.len() > 256
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+                || !token.contains(':')
+            {
+                update(gate, &item, "FAILED", 0, "telegram_token_invalid")?;
+                continue;
+            }
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|_| "telegram_client_failed")?
+                .post(format!("https://api.telegram.org/bot{token}/{method}"))
+                .multipart(form)
+                .send()
+                .await;
+            match response {
+                Err(_) => update(
+                    gate,
+                    &item,
+                    "UNKNOWN",
+                    0,
+                    "delivery_response_unknown_no_automatic_resend",
+                )?,
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let mut bytes = Vec::new();
+                    let mut valid = true;
+                    loop {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 65_536 => {
+                                bytes.extend_from_slice(&chunk)
+                            }
+                            Ok(None) => break,
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    let body: Value = if valid {
+                        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    if status == 200
+                        && body["ok"] == true
+                        && (body["result"]["message_id"].is_i64()
+                            || body["result"].as_array().is_some_and(|messages| {
+                                !messages.is_empty()
+                                    && messages.len()
+                                        == item.payload["images"].as_array().map_or(0, Vec::len)
+                                    && messages.iter().all(|m| m["message_id"].is_i64())
+                            }))
+                    {
+                        // Only identifiers, never Telegram's echoed text or credential-bearing errors.
+                        let receipt = json!({"message_id":body["result"]["message_id"],
+                            "message_ids":body["result"].as_array().map(|a|a.iter().map(|v|v["message_id"].clone()).collect::<Vec<_>>())});
+                        update(gate, &item, "DELIVERED", 0, &receipt.to_string())?;
+                    } else if status == 429 && body["ok"] == false {
+                        retry(
+                            gate,
+                            &item,
+                            now,
+                            body["parameters"]["retry_after"].as_i64(),
+                            "telegram_rate_limited",
+                        )?;
+                    } else if matches!(status, 400 | 401 | 403 | 404) && body["ok"] == false {
+                        update(gate, &item, "FAILED", 0, "telegram_request_rejected")?;
+                    } else {
+                        update(
+                            gate,
+                            &item,
+                            "UNKNOWN",
+                            0,
+                            "delivery_response_unknown_no_automatic_resend",
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_telegram(
+    config: &Config,
+    item: &Delivery,
+) -> Result<(String, reqwest::multipart::Form)> {
+    let recipient = &config
+        .service
+        .as_ref()
+        .and_then(|s| s.telegram.as_ref())
+        .ok_or("telegram_disabled")?
+        .recipient;
+    let method = item.payload["method"]
+        .as_str()
+        .ok_or("invalid_delivery_method")?;
+    let mut form = reqwest::multipart::Form::new().text("chat_id", recipient.clone());
+    if method == "sendMessage" {
+        let text = item.payload["text"].as_str().ok_or("missing_summary")?;
+        if text.encode_utf16().count() > 4096 {
+            return Err("summary_too_long".into());
+        }
+        form = form.text("text", text.to_owned());
+    } else {
+        let images: Vec<Image> = serde_json::from_value(item.payload["images"].clone())
+            .map_err(|_| "invalid_image_part")?;
+        if !matches!(method, "sendPhoto" | "sendDocument" | "sendMediaGroup")
+            || images.is_empty()
+            || (method == "sendMediaGroup" && !(2..=10).contains(&images.len()))
+            || (method != "sendMediaGroup" && images.len() != 1)
+        {
+            return Err("invalid_image_part".into());
+        }
+        let directory = config.state_directory.join("artifacts").join(&item.run);
+        let mut media = Vec::new();
+        for (index, image) in images.iter().enumerate() {
+            if (method == "sendDocument") != image.document {
+                return Err("image_delivery_route_mismatch".into());
+            }
+            let bytes = crate::artifact::upload_bytes(&directory, image)?;
+            let field = if method == "sendMediaGroup" {
+                format!("image{index}")
+            } else if method == "sendPhoto" {
+                "photo".into()
+            } else {
+                "document".into()
+            };
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(image.file.clone())
+                .mime_str("image/png")
+                .map_err(|_| "image_mime_invalid")?;
+            form = form.part(field.clone(), part);
+            media.push(json!({"type":"photo","media":format!("attach://{field}")}));
+        }
+        if method == "sendMediaGroup" {
+            form = form.text(
+                "media",
+                serde_json::to_string(&media).map_err(|_| "media_invalid")?,
+            );
+        }
+    }
+    Ok((method.into(), form))
+}
+
+async fn calendar_delivery(
+    gate: &Gate,
+    config: &Config,
+    calendar: &impl Calendar,
+    item: &Delivery,
+    now: i64,
+) -> Result<()> {
+    let id = item.payload["event"]
+        .as_str()
+        .ok_or("calendar_outbox_event_missing")?;
+    let event = match calendar.get(id).await {
+        Ok(event) => event,
+        Err(_) => {
+            if item.phase == "UNKNOWN" {
+                gate.connection().execute("UPDATE delivery_outbox SET attempts=?3 WHERE run_id=?1 AND channel='calendar' AND part=?2",
+                    params![item.run,item.part,item.attempts]).map_err(|_|"readback_attempts_failed")?;
+                update(
+                    gate,
+                    item,
+                    if item.attempts >= 8 {
+                        "FAILED"
+                    } else {
+                        "UNKNOWN"
+                    },
+                    now + 60_000,
+                    "calendar_readback_unavailable",
+                )?;
+            } else {
+                retry(gate, item, now, None, "calendar_get_failed")?;
+            }
+            return Ok(());
+        }
+    };
+    let props = &event.extended_properties.private;
+    if props.get("autocal.run_id") != Some(&item.run)
+        || props.get("autocal.claimant") != Some(&config.claimant)
+    {
+        return update(
+            gate,
+            item,
+            "FAILED",
+            0,
+            "calendar_claim_changed_no_overwrite",
+        );
+    }
+    let status = item.payload["result"]["status"]
+        .as_str()
+        .ok_or("calendar_status_missing")?;
+    if props.get("autocal.result_run") == Some(&item.run)
+        && props.get("autocal.state").map(String::as_str) == Some(status)
+    {
+        return update(
+            gate,
+            item,
+            "DELIVERED",
+            0,
+            "calendar_result_readback_confirmed",
+        );
+    }
+    if item.phase == "UNKNOWN" {
+        return update(
+            gate,
+            item,
+            "FAILED",
+            0,
+            "calendar_write_unknown_readback_not_confirmed",
+        );
+    }
+    let description = match merge_description(
+        &event.description,
+        item.payload["summary"].as_str().ok_or("summary_missing")?,
+    ) {
+        Ok(description) => description,
+        Err(_) => {
+            return update(
+                gate,
+                item,
+                "FAILED",
+                0,
+                "calendar_user_section_malformed_no_overwrite",
+            );
+        }
+    };
+    let mut properties = props.clone();
+    properties.insert("autocal.result_run".into(), item.run.clone());
+    properties.insert("autocal.state".into(), status.into());
+    gate.connection().execute("UPDATE delivery_outbox SET phase='SENDING',attempts=attempts+1 WHERE run_id=?1 AND channel='calendar' AND part=?2",
+        params![item.run,item.part]).map_err(|_|"calendar_delivery_intent_failed")?;
+    match calendar.result(&event, &description, properties).await {
+        Ok(()) | Err(PatchError::Unknown) => update(
+            gate,
+            item,
+            "UNKNOWN",
+            now + 1000,
+            "calendar_result_requires_readback",
+        ),
+        Err(PatchError::Conflict) => retry(
+            gate,
+            item,
+            now,
+            Some(1),
+            "calendar_etag_conflict_preserve_user_edits",
+        ),
+        Err(PatchError::Rejected(401 | 429)) => {
+            retry(gate, item, now, None, "calendar_temporarily_rejected")
+        }
+        Err(PatchError::Rejected(_)) => update(gate, item, "FAILED", 0, "calendar_result_rejected"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    struct FaultCalendar {
+        event: RefCell<crate::calendar::Event>,
+        writes: Cell<u32>,
+        conflict: Cell<bool>,
+    }
+    impl Calendar for FaultCalendar {
+        async fn access(&self) -> Result<Vec<crate::calendar::AccessRule>> {
+            Err("unused".into())
+        }
+        async fn list(&self, _: i64, _: i64, _: Option<&str>) -> Result<crate::calendar::Page> {
+            Err("unused".into())
+        }
+        async fn get(&self, _: &str) -> Result<crate::calendar::Event> {
+            Ok(self.event.borrow().clone())
+        }
+        async fn claim(
+            &self,
+            _: &crate::calendar::Event,
+            _: std::collections::BTreeMap<String, String>,
+        ) -> std::result::Result<(), PatchError> {
+            Err(PatchError::Rejected(501))
+        }
+        async fn result(
+            &self,
+            event: &crate::calendar::Event,
+            description: &str,
+            properties: std::collections::BTreeMap<String, String>,
+        ) -> std::result::Result<(), PatchError> {
+            self.writes.set(self.writes.get() + 1);
+            if self.conflict.replace(false) {
+                let mut current = self.event.borrow_mut();
+                current.description.push_str("\nconcurrent user edit");
+                current.etag.push('x');
+                return Err(PatchError::Conflict);
+            }
+            assert_eq!(self.event.borrow().etag, event.etag);
+            let mut current = self.event.borrow_mut();
+            current.description = description.into();
+            current.extended_properties.private = properties;
+            Err(PatchError::Unknown)
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_conflict_and_lost_response_do_not_repeat_execution_or_confirmed_telegram_parts()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            execution_mode: "trusted-account".into(),
+            calendar_id: "fixture@example.com".into(),
+            claimant: "fixture".into(),
+            state_directory: root.path().join("state"),
+            allowed_writers: vec![],
+            projects: std::collections::BTreeMap::new(),
+            oauth: None,
+            acceptance_window: None,
+            handoff_regression: None,
+            service: Some(crate::config::Service {
+                manual_only: false,
+                listen: "127.0.0.1:12345".parse().unwrap(),
+                token: "unused".into(),
+                telegram: Some(crate::config::Telegram {
+                    token_file: root.path().join("MUST_NOT_READ"),
+                    recipient: "42".into(),
+                }),
+                scan_seconds: 60,
+                retention_days: 30,
+            }),
+        };
+        let ledger = crate::discovery::Ledger::open(&config).unwrap();
+        initialize(&ledger.gate).unwrap();
+        let gate = &ledger.gate;
+        gate.connection().execute("INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason,run_id,snapshot) VALUES(?1,'event','{}','STOPPING','verified','run','{}')",[&config.calendar_id]).unwrap();
+        gate.connection()
+            .execute(
+                "INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES('run',0,0)",
+                [],
+            )
+            .unwrap();
+        let event:crate::calendar::Event=serde_json::from_value(json!({"id":"event","etag":"v1","description":"original instructions",
+            "extendedProperties":{"private":{"autocal.run_id":"run","autocal.claimant":"fixture"}}})).unwrap();
+        let calendar = FaultCalendar {
+            event: RefCell::new(event),
+            writes: Cell::new(0),
+            conflict: Cell::new(true),
+        };
+        finish(
+            gate,
+            &config,
+            "run",
+            &json!({"run_id":"run","status":"UNVERIFIED","reason":"coverage_missing",
+            "project":"demo","session_id":null,"stop_verified":true,"checks":[],"artifacts":[]}),
+            0,
+        )
+        .unwrap();
+        let deliveries = root.path().join("telegram");
+        crate::supervisor::private_directory(&deliveries).unwrap();
+        drain(gate, &config, &calendar, 0, Some(&deliveries))
+            .await
+            .unwrap();
+        assert_eq!(calendar.writes.get(), 1);
+        assert!(deliveries.join("run-0.json").exists());
+        drain(gate, &config, &calendar, 1000, Some(&deliveries))
+            .await
+            .unwrap();
+        assert_eq!(calendar.writes.get(), 2);
+        drain(gate, &config, &calendar, 2000, Some(&deliveries))
+            .await
+            .unwrap();
+        assert_eq!(
+            calendar.writes.get(),
+            2,
+            "unknown PATCH must only GET-reconcile"
+        );
+        assert!(
+            calendar
+                .event
+                .borrow()
+                .description
+                .starts_with("original instructions\nconcurrent user edit")
+        );
+        let states: Vec<(String, i64)> = gate
+            .connection()
+            .prepare("SELECT phase,attempts FROM delivery_outbox ORDER BY channel")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            states,
+            vec![("DELIVERED".into(), 2), ("DELIVERED".into(), 1)]
+        );
+        gate.connection()
+            .execute(
+                "UPDATE delivery_outbox SET phase='SENDING' WHERE channel='telegram'",
+                [],
+            )
+            .unwrap();
+        recover(gate).unwrap();
+        std::fs::remove_file(deliveries.join("run-0.json")).unwrap();
+        drain(
+            gate,
+            &config,
+            &crate::scheduler::Source::Unavailable,
+            3000,
+            Some(&deliveries),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !deliveries.join("run-0.json").exists(),
+            "unknown Telegram delivery must not automatically repeat"
+        );
+    }
+
+    #[test]
+    fn rate_limit_backoff_is_bounded_and_does_not_change_execution_state() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = Gate::open(&root.path().join("state")).unwrap();
+        initialize(&gate).unwrap();
+        gate.connection().execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES('r','telegram',0,'PENDING','{}')",[]).unwrap();
+        for attempts in 1..=8 {
+            let item = Delivery {
+                run: "r".into(),
+                channel: "telegram".into(),
+                part: 0,
+                phase: "PENDING".into(),
+                attempts,
+                payload: json!({}),
+            };
+            retry(&gate, &item, 1000, Some(123), "rate_limited").unwrap();
+            let (phase, next): (String, i64) = gate
+                .connection()
+                .query_row("SELECT phase,next_ms FROM delivery_outbox", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(next, 124_000);
+            assert_eq!(phase, if attempts == 8 { "FAILED" } else { "PENDING" });
+        }
+    }
+    #[test]
+    fn telegram_group_boundaries_and_document_fallback() {
+        let image = Image {
+            file: "x.png".into(),
+            sha256: "digest".into(),
+            size: 1,
+            width: 1,
+            height: 1,
+            document: false,
+        };
+        for (count, methods) in [
+            (0, vec![]),
+            (1, vec!["sendPhoto"]),
+            (2, vec!["sendMediaGroup"]),
+            (10, vec!["sendMediaGroup"]),
+            (11, vec!["sendMediaGroup", "sendPhoto"]),
+            (21, vec!["sendMediaGroup", "sendMediaGroup", "sendPhoto"]),
+        ] {
+            assert_eq!(
+                parts(&vec![image.clone(); count])
+                    .iter()
+                    .map(|p| p["method"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                methods
+            );
+        }
+        let mut document = image;
+        document.document = true;
+        assert_eq!(parts(&[document])[0]["method"], "sendDocument");
+    }
+    #[test]
+    fn calendar_report_merge_preserves_both_user_sections() {
+        let description = "user edit\n<!-- AutoCal:begin -->old<!-- AutoCal:end -->\nnew user edit";
+        assert_eq!(
+            merge_description(description, "new").unwrap(),
+            "user edit\n<!-- AutoCal:begin -->\nnew\n<!-- AutoCal:end -->\nnew user edit"
+        );
+        assert!(merge_description("<!-- AutoCal:begin -->missing end", "new").is_err());
+    }
+}

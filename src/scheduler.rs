@@ -1,0 +1,265 @@
+use crate::calendar::{AccessRule, Calendar, Event, GoogleCalendar, Page, PatchError};
+use crate::config::{Config, Result};
+use crate::discovery::{Ledger, claim_candidates, discover};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Serialize, Deserialize)]
+struct Fixture {
+    events: Vec<Event>,
+    access: Vec<AccessRule>,
+}
+
+pub(crate) enum Source {
+    Google(GoogleCalendar),
+    Fixture(PathBuf),
+    Unavailable,
+}
+
+impl Source {
+    pub(crate) async fn connect(config: &Config, fixture: Option<&Path>) -> Result<Self> {
+        match fixture {
+            Some(path) => Ok(Self::Fixture(path.join("calendar.json"))),
+            None => Ok(Self::Google(GoogleCalendar::new(
+                config.calendar_id.clone(),
+                config
+                    .oauth
+                    .as_ref()
+                    .ok_or("oauth_configuration_required")?
+                    .access_token()
+                    .await?,
+            )?)),
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Fixture> {
+    let bytes = crate::config::private_file(path)?;
+    serde_json::from_slice(&bytes).map_err(|_| "synthetic_calendar_invalid".into())
+}
+
+impl Calendar for Source {
+    async fn access(&self) -> Result<Vec<AccessRule>> {
+        match self {
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+            Self::Google(client) => client.access().await,
+            Self::Fixture(path) => Ok(load(path)?.access),
+        }
+    }
+    async fn list(&self, lower: i64, upper: i64, page: Option<&str>) -> Result<Page> {
+        match self {
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+            Self::Google(client) => client.list(lower, upper, page).await,
+            Self::Fixture(path) => Ok(Page {
+                items: load(path)?.events,
+                next_page_token: None,
+            }),
+        }
+    }
+    async fn get(&self, id: &str) -> Result<Event> {
+        match self {
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+            Self::Google(client) => client.get(id).await,
+            Self::Fixture(path) => load(path)?
+                .events
+                .into_iter()
+                .find(|e| e.id == id)
+                .ok_or("synthetic_event_missing".into()),
+        }
+    }
+    async fn claim(
+        &self,
+        event: &Event,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        match self {
+            Self::Unavailable => Err(PatchError::Rejected(503)),
+            Self::Google(client) => client.claim(event, properties).await,
+            Self::Fixture(path) => fixture_patch(path, event, None, properties),
+        }
+    }
+    async fn result(
+        &self,
+        event: &Event,
+        description: &str,
+        properties: BTreeMap<String, String>,
+    ) -> std::result::Result<(), PatchError> {
+        match self {
+            Self::Unavailable => Err(PatchError::Rejected(503)),
+            Self::Google(client) => client.result(event, description, properties).await,
+            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties),
+        }
+    }
+}
+
+fn fixture_patch(
+    path: &Path,
+    event: &Event,
+    description: Option<&str>,
+    properties: BTreeMap<String, String>,
+) -> std::result::Result<(), PatchError> {
+    let mut fixture = load(path).map_err(|_| PatchError::Unknown)?;
+    let current = fixture
+        .events
+        .iter_mut()
+        .find(|e| e.id == event.id)
+        .ok_or(PatchError::Rejected(404))?;
+    if current.etag != event.etag {
+        return Err(PatchError::Conflict);
+    }
+    current.extended_properties.private = properties;
+    if let Some(text) = description {
+        current.description = text.into();
+    }
+    current.etag.push('x');
+    crate::auth::durable_json(path, &fixture).map_err(|_| PatchError::Unknown)
+}
+
+pub(crate) fn worker(
+    config: Config,
+    fixture: Option<PathBuf>,
+    stopping: Arc<AtomicBool>,
+    clock_gate: Arc<std::sync::Mutex<crate::gate::Gate>>,
+) -> Result<()> {
+    let ledger = Ledger::open(&config)?;
+    ledger.bind_transport(if fixture.is_some() {
+        "synthetic-service-v1"
+    } else {
+        "google-calendar-v3"
+    })?;
+    crate::outbox::initialize(&ledger.gate)?;
+    crate::outbox::recover(&ledger.gate)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "scheduler_runtime_failed")?;
+    runtime.block_on(async {
+        let clock_now = || -> Result<i64> {
+            let gate = clock_gate
+                .lock()
+                .map_err(|_| "scheduler_clock_lock_failed")?;
+            let sample = crate::clock::sample().map_err(|_| "scheduler_clock_unavailable")?;
+            if !gate
+                .observe_time(&sample)
+                .map_err(|_| "scheduler_clock_storage_failed")?
+            {
+                return Err("clock_fault_new_claims_paused".into());
+            }
+            Ok(sample.wall_ms)
+        };
+        let mut next_scan = 0;
+        while !stopping.load(Ordering::Relaxed) {
+            let tick = async {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| "delivery_clock_unavailable")?
+                    .as_millis();
+                let now = i64::try_from(wall).map_err(|_| "delivery_clock_overflow")?;
+                let source = Source::connect(&config, fixture.as_deref())
+                    .await
+                    .unwrap_or(Source::Unavailable);
+                if now >= next_scan && !matches!(source, Source::Unavailable) && clock_now().is_ok()
+                {
+                    let scan = async {
+                        discover(&source, &config, &ledger, now).await?;
+                        claim_candidates(&source, &config, &ledger, clock_now).await
+                    }
+                    .await;
+                    if scan.is_err() {
+                        crate::ops::log(
+                            &config,
+                            "calendar_discovery_or_claim_paused_delivery_independent",
+                        );
+                    }
+                    next_scan = now
+                        + config
+                            .service
+                            .as_ref()
+                            .ok_or("service_required")?
+                            .scan_seconds as i64
+                            * 1000;
+                }
+                finalize_unexecuted(&ledger, &config, now)?;
+                recover_completed(&ledger, &config, now)?;
+                let synthetic = fixture.as_ref().map(|p| p.join("telegram"));
+                crate::outbox::drain(&ledger.gate, &config, &source, now, synthetic.as_deref())
+                    .await?;
+                Ok::<_, String>(())
+            }
+            .await;
+            if let Err(error) = tick {
+                eprintln!("AutoCal scheduling/delivery paused: {error}");
+                crate::ops::log(&config, "scheduling_or_delivery_paused");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Ok(())
+    })
+}
+
+fn finalize_unexecuted(ledger: &Ledger, config: &Config, now: i64) -> Result<()> {
+    let rows=ledger.gate.connection().prepare(
+        "SELECT event_id,phase,reason FROM event_instances WHERE phase IN ('REJECTED','MISSED','CANCELLED','BLOCKED','NEEDS_REVIEW')
+         AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=event_instances.run_id)")
+        .map_err(|_|"unexecuted_query_failed")?
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+        .map_err(|_|"unexecuted_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"unexecuted_query_failed")?;
+    for (event, phase, reason) in rows {
+        let tx = ledger
+            .gate
+            .connection()
+            .unchecked_transaction()
+            .map_err(|_| "unexecuted_transaction_failed")?;
+        tx.execute("UPDATE event_instances SET run_id=coalesce(run_id,lower(hex(randomblob(16)))) WHERE calendar_id=?1 AND event_id=?2",
+            rusqlite::params![config.calendar_id,event]).map_err(|_|"unexecuted_identity_failed")?;
+        let run: String = tx
+            .query_row(
+                "SELECT run_id FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
+                rusqlite::params![config.calendar_id, event],
+                |r| r.get(0),
+            )
+            .map_err(|_| "unexecuted_identity_failed")?;
+        tx.execute(
+            "INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES(?1,?2,?2)",
+            rusqlite::params![run, now],
+        )
+        .map_err(|_| "unexecuted_run_failed")?;
+        tx.commit().map_err(|_| "unexecuted_commit_failed")?;
+        crate::outbox::finish(
+            &ledger.gate,
+            config,
+            &run,
+            &json!({
+                "run_id":run,"status":phase,"reason":reason,"session_id":null,"project":"unavailable",
+                "stop_verified":true,"checks":[],"artifacts":[],"git":null
+            }),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn recover_completed(ledger: &Ledger, config: &Config, now: i64) -> Result<()> {
+    let rows=ledger.gate.connection().prepare(
+        "SELECT s.run_id,s.evidence,c.session,c.project FROM scheduled_runs s JOIN completed_runs c ON c.run_id=s.run_id WHERE s.result IS NULL")
+        .map_err(|_|"completed_query_failed")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
+        .map_err(|_|"completed_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"completed_query_failed")?;
+    for (run, evidence, session, project) in rows {
+        let evidence: serde_json::Value =
+            serde_json::from_str(&evidence).map_err(|_| "completed_evidence_invalid")?;
+        let mut result = evidence["pending_result"].clone();
+        if result.is_null() {
+            result = json!({"run_id":run,"status":"UNVERIFIED","reason":"stopped_after_restart_missing_result_evidence",
+                "session_id":if session.is_empty(){Value::Null}else{json!(session)},"project":project,"checks":[],"artifacts":[]});
+        }
+        result["stop_verified"] = json!(true);
+        crate::outbox::finish(&ledger.gate, config, &run, &result, now)?;
+    }
+    Ok(())
+}
