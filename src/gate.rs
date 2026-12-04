@@ -159,7 +159,7 @@ impl Gate {
         self.acquire_inner(
             repository,
             &format!("session:{session}"),
-            Some((project, session, now_ms, None)),
+            Some((project, session, now_ms, None, 900_000)),
         )
     }
 
@@ -169,11 +169,12 @@ impl Gate {
         project: &str,
         run_id: &str,
         now: i64,
+        budget_ms: i64,
     ) -> Result<Admission> {
         self.acquire_inner(
             repository,
             &format!("scheduled:{run_id}"),
-            Some((project, "", now, Some(run_id))),
+            Some((project, "", now, Some(run_id), budget_ms)),
         )
     }
 
@@ -181,7 +182,7 @@ impl Gate {
         &self,
         repository: &Path,
         owner: &str,
-        run: Option<(&str, &str, i64, Option<&str>)>,
+        run: Option<(&str, &str, i64, Option<&str>, i64)>,
     ) -> Result<Admission> {
         if owner.trim().is_empty() {
             return Err("lease owner must not be empty".into());
@@ -192,7 +193,7 @@ impl Gate {
         }
         let key = repository.to_str().ok_or("repository path must be UTF-8")?;
         let transaction = self.0.unchecked_transaction()?;
-        if let Some((_, _, now, _)) = run
+        if let Some((_, _, now, _, _)) = run
             && !Self::observe_clock(&transaction, now)?
         {
             transaction.commit()?;
@@ -206,8 +207,8 @@ impl Gate {
             params![key, owner, token],
         )?;
         if inserted == 1 {
-            if let Some((project, session, now, run_id)) = run {
-                let deadline = now.checked_add(900_000).ok_or("deadline overflow")?;
+            if let Some((project, session, now, run_id, budget_ms)) = run {
+                let deadline = now.checked_add(budget_ms).ok_or("deadline overflow")?;
                 transaction.execute(
                     "INSERT INTO coordinator_runs
                      (run_id, repository, project, session, started_at_ms, deadline_at_ms, phase, reason)

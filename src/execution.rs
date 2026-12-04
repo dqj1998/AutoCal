@@ -54,6 +54,75 @@ async fn generation(app: &App, project: &Project) -> std::result::Result<String,
         .to_owned())
 }
 
+/// Runs trusted local checks before an executor is allowed to start. A failed
+/// browser bridge or missing login is rejected here instead of becoming an
+/// unattended improvisation inside the session.
+fn run_preflight(
+    checks: &[crate::config::Preflight],
+) -> std::result::Result<Vec<Value>, String> {
+    let mut results = Vec::new();
+    for check in checks {
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new(&check.program);
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH")
+                    .unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            )
+            .args(&check.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for key in ["HOME", "BSK_HOME", "BSK_BIN"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let child = command
+            .spawn()
+            .map_err(|_| "preflight_spawn_failed".to_string())?;
+        let pid = child.id();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog = finished.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if !watchdog.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        });
+        let output = child
+            .wait_with_output()
+            .map_err(|_| "preflight_wait_failed".to_string())?;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let exit = output.status.code().unwrap_or(-1);
+        let passed = exit == check.expected_exit
+            && check
+                .stdout_contains
+                .iter()
+                .all(|needle| stdout.contains(needle));
+        results.push(json!({
+            "program": check.program.to_string_lossy(),
+            "args": check.args,
+            "exit": exit,
+            "expected_exit": check.expected_exit,
+            "passed": passed,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "stdout": stdout.chars().take(4096).collect::<String>(),
+            "stderr": stderr.chars().take(2048).collect::<String>()
+        }));
+        if !passed {
+            break;
+        }
+    }
+    Ok(results)
+}
+
 pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
     if crate::ops::free_space(&config.state_directory).map_err(|_| storage_fault())?
@@ -157,9 +226,13 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
         instruction.project.clone(),
         run.clone(),
     );
+    let budget_ms = i64::try_from(settings.run_budget_seconds)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .ok_or_else(storage_fault)?;
     let gen_id = generation(app, project).await?;
     let admitted=with_gate(app,move|gate|{
-        if !matches!(gate.acquire_scheduled(&repository,&alias,&id,now_ms()?).map_err(|_|storage_fault())?,Admission::Acquired(_)) { return Ok(false); }
+        if !matches!(gate.acquire_scheduled(&repository,&alias,&id,now_ms()?,budget_ms).map_err(|_|storage_fault())?,Admission::Acquired(_)) { return Ok(false); }
         // A crash between acquisition and binding retains the lease; never re-admit the event.
         gate.bind_generation(&gen_id,&repository).map_err(|_|storage_fault())?;
         let tx=gate.connection().unchecked_transaction().map_err(|_|storage_fault())?;
@@ -171,12 +244,75 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     if !admitted {
         return Ok(());
     }
-    let repository = project.directory.clone();
+    let mut preflight_evidence = Vec::new();
+    if !settings.preflight.is_empty() {
+        let checks = settings.preflight.clone();
+        let preflight = tokio::task::spawn_blocking(move || run_preflight(&checks))
+            .await
+            .map_err(|_| storage_fault())?;
+        preflight_evidence = match preflight {
+            Ok(checks) => checks,
+            Err(error) => vec![json!({"passed":false,"error":error})],
+        };
+        let passed = preflight_evidence
+            .iter()
+            .all(|check| check["passed"] == true);
+        if !passed {
+            let reason = if preflight_evidence
+                .iter()
+                .any(|check| check.get("error").is_some())
+            {
+                "preflight_unavailable"
+            } else {
+                "preflight_failed"
+            };
+            let result = json!({"run_id":run,"status":"REJECTED","reason":reason,"session_id":null,
+                "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null,
+                "preflight":preflight_evidence.clone()});
+            let mut evidence = json!({
+                "pending_result":result,
+                "preflight": preflight_evidence
+            });
+            save(app, &run, "STOPPING", &evidence).await?;
+            rotate(app, project, None, true).await?;
+            evidence["pending_result"]["stop_verified"] = json!(true);
+            return finish(app, &run, evidence["pending_result"].clone()).await;
+        }
+    }
+    let sandboxed = settings.sandbox || instruction.project == crate::config::DIRECT_ALIAS;
+    let workspace = if sandboxed {
+        let root = config.state_directory.join("workspaces");
+        supervisor::private_directory(&root).map_err(|_| storage_fault())?;
+        let destination = root.join(&run);
+        let source = project.directory.clone();
+        let copy_destination = destination.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::workspace::copy(&source, &copy_destination)
+        })
+        .await
+        .map_err(|_| storage_fault())?
+        {
+            Ok(()) => destination,
+            Err(reason) => {
+                let result = json!({"run_id":run,"status":"REJECTED","reason":reason,"session_id":null,
+                    "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null});
+                let mut evidence = json!({"pending_result":result});
+                save(app, &run, "STOPPING", &evidence).await?;
+                rotate(app, project, None, true).await?;
+                evidence["pending_result"]["stop_verified"] = json!(true);
+                return finish(app, &run, evidence["pending_result"].clone()).await;
+            }
+        }
+    } else {
+        project.directory.clone()
+    };
+    let git_workspace = workspace.clone();
+    let require_clean = !sandboxed;
     let git = tokio::task::spawn_blocking(move || {
-        if !crate::git::clean(&repository)? {
+        if require_clean && !crate::git::clean(&git_workspace)? {
             return Err("dirty_worktree_automatic_execution_refused".into());
         }
-        crate::git::head(&repository)
+        crate::git::head(&git_workspace)
     })
     .await
     .map_err(|_| storage_fault())?;
@@ -198,11 +334,63 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     supervisor::private_directory(&run_directory).map_err(|_| storage_fault())?;
     supervisor::private_directory(&run_directory.join("incoming")).map_err(|_| storage_fault())?;
     let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
+        "workspace":workspace.to_string_lossy(),
         "verification_version":settings.verification_version,
+        "run_budget_seconds":settings.run_budget_seconds,
+        "preflight":preflight_evidence,
         "coverage":settings.covered_instructions.iter().any(|text|text.trim()==format!("{}\n{}",instruction.summary,instruction.text))});
     save(app, &run, "PREPARING", &evidence).await?;
+    let mut delivered = Vec::new();
+    if !instruction.attachments.is_empty() {
+        let attachment_directory = run_directory.join("incoming").join("attachments");
+        supervisor::private_directory(&attachment_directory).map_err(|_| storage_fault())?;
+        let mut statuses = Vec::new();
+        let mut total_bytes = 0_u64;
+        let mut failure = None;
+        for (index, attachment) in instruction.attachments.iter().enumerate() {
+            let name = crate::attachments::safe_filename(index, attachment);
+            let destination = attachment_directory.join(&name);
+            match source.download_attachment(attachment, &destination).await {
+                Ok(bytes) => {
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    if total_bytes > crate::attachments::MAX_TOTAL_BYTES {
+                        let _ = tokio::fs::remove_file(&destination).await;
+                        statuses.push(json!({"index":index,"status":"failed","reason":"attachment_total_too_large"}));
+                        failure = Some("attachment_total_too_large");
+                        break;
+                    }
+                    statuses.push(
+                        json!({"index":index,"status":"downloaded","bytes":bytes,"file":name}),
+                    );
+                    delivered.push(crate::attachments::Delivered {
+                        title: attachment.title.clone(),
+                        mime_type: attachment.mime_type.clone(),
+                        file_url: attachment.file_url.clone(),
+                        file_id: attachment.file_id.clone(),
+                        local: destination,
+                    });
+                }
+                Err(reason) => {
+                    statuses.push(json!({"index":index,"status":"failed","reason":reason}));
+                    failure = Some("attachment_unavailable");
+                    break;
+                }
+            }
+        }
+        evidence["attachments"] = json!(statuses);
+        if let Some(reason) = failure {
+            let result = json!({"run_id":run,"status":"REJECTED","reason":reason,"session_id":null,
+                "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null});
+            let attachments = evidence["attachments"].clone();
+            let mut failed = json!({"pending_result":result,"attachments":attachments});
+            save(app, &run, "STOPPING", &failed).await?;
+            rotate(app, project, None, true).await?;
+            failed["pending_result"]["stop_verified"] = json!(true);
+            return finish(app, &run, failed["pending_result"].clone()).await;
+        }
+    }
     let executor = settings.executor.as_ref().ok_or_else(storage_fault)?;
-    let body = json!({"title":format!("AutoCal {run}"),"location":{"directory":project.directory},
+    let body = json!({"title":format!("AutoCal {run}"),"location":{"directory":workspace},
         "model":executor.model,"permissions":executor.permissions});
     let created = upstream(
         app,
@@ -215,7 +403,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let session = match created
         .and_then(|(_, bytes)| json_response(&bytes))
         .and_then(|v| {
-            if v["data"]["location"]["directory"].as_str() != project.directory.to_str() {
+            if v["data"]["location"]["directory"].as_str() != workspace.to_str() {
                 return Err(failed("created_session_directory_mismatch"));
             }
             v["data"]["id"]
@@ -240,7 +428,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let (id, session_id, repository, head) = (
         run.clone(),
         session.clone(),
-        project.directory.clone(),
+        workspace.clone(),
         head.clone(),
     );
     with_gate(app, move |gate| {
@@ -307,12 +495,19 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     }
     evidence["prompt_intent_ms"] = json!(now_ms()?);
     save(app, &run, "DISPATCHING", &evidence).await?;
-    let text = format!(
+    let mut text = format!(
         "AutoCal run {run}. Work only on this registered project. Do not daemonize or leave background work. Do not send notifications or calendar requests. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
         instruction.summary,
         instruction.text,
         run_directory.join("incoming").display()
     );
+    text.push_str(&crate::attachments::prompt_fragment(&delivered));
+    if let Some(publish) = &settings.publish {
+        text.push_str(&format!(
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"published\":[{{\"platform\":\"...\",\"url\":\"https://...\"}}],\"drafts\":[]}}. AutoCal fetches each URL independently; do not claim success as evidence.",
+            workspace.join(&publish.result_file).display()
+        ));
+    }
     let submitted = upstream(
         app,
         project,
@@ -365,6 +560,38 @@ async fn uncertain(
     finish(app, run, result).await
 }
 
+fn close_browser_scope(repository: &std::path::Path) {
+    let Some(bsk) = std::env::var_os("BSK_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let candidate = std::path::PathBuf::from("/Users/dqj/.local/bin/bsk");
+            candidate.is_file().then_some(candidate)
+        })
+    else {
+        return;
+    };
+    let mut command = std::process::Command::new(bsk);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        )
+        .arg("close")
+        .arg("--scope")
+        .arg(supervisor::browser_scope(repository))
+        .arg("--json")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for key in ["HOME", "BSK_HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let _ = command.status();
+}
+
 async fn stop_with_result(
     app: &App,
     project: &Project,
@@ -378,7 +605,8 @@ async fn stop_with_result(
     evidence["pending_result"] = json!({"run_id":run,"project":alias,"session_id":session,"status":status,"reason":reason,
         "stop_verified":false,"verification_version":evidence["verification_version"],
         "checks":evidence["checks"],"artifacts":evidence.get("artifacts").cloned().unwrap_or(json!([])),
-        "git":evidence["git"],"usage":null});
+        "git":evidence["git"],"usage":null,
+        "publish":evidence.get("publish").cloned().unwrap_or(json!(null))});
     save(app, run, "STOPPING", evidence).await?;
     if rotate(app, project, Some(session), true).await.is_err() {
         return uncertain(
@@ -391,8 +619,125 @@ async fn stop_with_result(
         )
         .await;
     }
+    close_browser_scope(&project.directory);
     evidence["pending_result"]["stop_verified"] = json!(true);
     finish(app, run, evidence["pending_result"].clone()).await
+}
+
+pub(crate) async fn review_publish(
+    workspace: &std::path::Path,
+    publish: &crate::config::Publish,
+) -> (Value, Option<&'static str>) {
+    let path = workspace.join(&publish.result_file);
+    let mut entries = Vec::new();
+    let mut drafts = Vec::new();
+    let mut read_error = None;
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                if value.get("published").is_none() || value.get("drafts").is_none() {
+                    read_error = Some("publish_result_incomplete");
+                }
+                entries = value["published"].as_array().cloned().unwrap_or_default();
+                drafts = value["drafts"].as_array().cloned().unwrap_or_default();
+            }
+            Err(_) => read_error = Some("publish_result_invalid_json"),
+        },
+        Err(_) => read_error = Some("publish_result_missing"),
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0 Safari/537.36")
+        .build();
+    let Ok(client) = client else {
+        return (
+            json!({"result_file": publish.result_file, "error": "publish_verifier_unavailable"}),
+            Some("publish_verifier_unavailable"),
+        );
+    };
+    let mut checks = Vec::new();
+    for entry in &entries {
+        let url = entry["url"].as_str().unwrap_or("");
+        let platform = entry["platform"].as_str().unwrap_or("unknown");
+        let mut check = json!({
+            "platform": platform,
+            "url": url,
+            "passed": false
+        });
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || !publish.url_contains.iter().all(|text| url.contains(text))
+        {
+            check["reason"] = json!("url_mismatch");
+            checks.push(check);
+            continue;
+        }
+        match client.get(url).send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let bytes = response.bytes().await.unwrap_or_default();
+                let body = String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]);
+                let content_ok = publish
+                    .page_contains
+                    .iter()
+                    .all(|text| body.contains(text));
+                check["status"] = json!(status);
+                check["content_ok"] = json!(content_ok);
+                check["passed"] = json!(status == publish.expected_status && content_ok);
+                if check["passed"] != true {
+                    check["reason"] = json!("status_or_content_mismatch");
+                }
+            }
+            Err(_) => {
+                check["reason"] = json!("request_failed");
+            }
+        }
+        checks.push(check);
+    }
+    let drafts_left = !drafts.is_empty();
+    let evidence = json!({
+        "result_file": publish.result_file,
+        "checks": checks,
+        "drafts": drafts,
+        "read_error": read_error
+    });
+    let reason = if let Some(error) = read_error {
+        Some(error)
+    } else if entries.is_empty() {
+        Some("publish_result_empty")
+    } else if drafts_left {
+        Some("publish_drafts_left")
+    } else if checks.iter().all(|check| check["passed"] == true) {
+        None
+    } else {
+        Some("published_url_verification_failed")
+    };
+    (evidence, reason)
+}
+
+async fn verify_publish(
+    app: &App,
+    project: &Project,
+    run: &crate::gate::Run,
+    workspace: &std::path::Path,
+    publish: &crate::config::Publish,
+    evidence: &mut Value,
+) -> std::result::Result<(), Fault> {
+    let (publish_evidence, reason) = review_publish(workspace, publish).await;
+    evidence["publish"] = publish_evidence;
+    let (status, reason) = match reason {
+        None => ("SUCCEEDED", "published_urls_verified"),
+        Some(reason) => ("UNVERIFIED", reason),
+    };
+    stop_with_result(
+        app,
+        project,
+        &run.run_id,
+        &run.session,
+        &run.project,
+        (status, reason),
+        evidence,
+    )
+    .await
 }
 
 pub(super) async fn reconcile(
@@ -411,6 +756,10 @@ pub(super) async fn reconcile(
         return Ok(false);
     };
     let mut evidence: Value = serde_json::from_str(&evidence).map_err(|_| storage_fault())?;
+    let workspace = evidence["workspace"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| project.directory.clone());
     if result.is_some() {
         if run.stop_requested {
             let _ = rotate(
@@ -471,29 +820,11 @@ pub(super) async fn reconcile(
         .await?;
         return Ok(true);
     }
-    let timeline = data(
-        app,
-        project,
-        &format!("/api/session/{}/message?order=desc&limit=100", run.session),
-    )
-    .await?;
-    let messages = array(&timeline)?;
     if phase == "EXECUTING" {
-        let terminal = inbox
-            .and_then(|inbox| messages.iter().position(|m| m["id"] == inbox))
-            .and_then(|index| {
-                messages[..index].iter().find(|m| {
-                    m["type"] == "idle"
-                        && matches!(
-                            m["outcome"].as_str(),
-                            Some("succeeded" | "failed" | "interrupted")
-                        )
-                        && m["time"]["created"]
-                            .as_i64()
-                            .is_some_and(|t| t >= run.started_at_ms)
-                })
-            });
-        let Some(terminal) = terminal else {
+        // Do not fetch the full message timeline: tool outputs (PDF and image
+        // reads) can be several megabytes each. `terminal_idle` falls back to
+        // the prompt plus the idle-only feed when the snapshot is empty.
+        let Some(terminal) = terminal_idle(app, project, run, inbox, &[]).await? else {
             return Ok(true);
         };
         evidence["model_outcome"] = terminal["outcome"].clone();
@@ -514,7 +845,7 @@ pub(super) async fn reconcile(
         let shells = data(
             app,
             project,
-            &format!("/api/shell?{}", location_query(project)),
+            &format!("/api/shell?{}", location_query(&workspace)),
         )
         .await?;
         let pending = data(app, project, &format!("/api/session/{}/inbox", run.session)).await?;
@@ -524,17 +855,41 @@ pub(super) async fn reconcile(
         {
             return Ok(true);
         }
+        let settings = app
+            .schedule
+            .as_ref()
+            .and_then(|config| config.projects.get(&run.project))
+            .ok_or_else(storage_fault)?;
+        if let Some(publish) = &settings.publish {
+            return verify_publish(app, project, run, &workspace, publish, &mut evidence)
+                .await
+                .map(|_| true);
+        }
         save(app, &run.run_id, "VERIFYING", &evidence).await?;
     } else if phase != "VERIFYING" {
         // Durable dispatch/preparation intent never becomes a second submission after restart.
         return Ok(true);
     }
     let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
-    let checks: Vec<crate::config::Verification> =
+    let mut checks: Vec<crate::config::Verification> =
         serde_json::from_value(snapshot["verification"]["verification"].clone())
             .map_err(|_| storage_fault())?;
+    for check in &mut checks {
+        if let Ok(relative) = check.directory.strip_prefix(&project.directory) {
+            check.directory = workspace.join(relative);
+        }
+    }
     if !evidence["active_check"].is_null() {
         let active = &evidence["active_check"];
+        // Verification shells are rare; fetch a bounded tail only when one is
+        // actually in flight, instead of on every lifecycle tick.
+        let timeline = data(
+            app,
+            project,
+            &format!("/api/session/{}/message?order=desc&limit=5", run.session),
+        )
+        .await?;
+        let messages = array(&timeline)?;
         let completed = messages.iter().find(|message| {
             message["type"] == "shell"
                 && message["command"] == active["command"]
@@ -589,7 +944,7 @@ pub(super) async fn reconcile(
     }
     let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
     let directory = config.state_directory.join("artifacts").join(&run.run_id);
-    let repository = project.directory.clone();
+    let repository = workspace.clone();
     let before = evidence["before_head"]
         .as_str()
         .ok_or_else(storage_fault)?
@@ -636,6 +991,63 @@ pub(super) async fn reconcile(
     )
     .await?;
     Ok(true)
+}
+
+/// Find the terminal idle event that proves this run's prompt finished.
+///
+/// The snapshot is bounded, so a long session can scroll the submission marker
+/// out of it. When that happens, anchor on the prompt message itself and ask
+/// for the idle-only feed instead of never detecting completion.
+pub(super) async fn terminal_idle(
+    app: &App,
+    project: &Project,
+    run: &crate::gate::Run,
+    inbox: Option<&str>,
+    messages: &[Value],
+) -> std::result::Result<Option<Value>, Fault> {
+    let Some(inbox) = inbox else {
+        return Ok(None);
+    };
+    if let Some(index) = messages.iter().position(|message| message["id"] == inbox) {
+        return Ok(newest_terminal(&messages[..index], run.started_at_ms).cloned());
+    }
+    let prompt = data(
+        app,
+        project,
+        &format!("/api/session/{}/message/{inbox}", run.session),
+    )
+    .await?;
+    let since = prompt["time"]["created"]
+        .as_i64()
+        .map(|created| created.max(run.started_at_ms))
+        .unwrap_or(run.started_at_ms);
+    let idles = data(
+        app,
+        project,
+        &format!(
+            "/api/session/{}/message?type=idle&order=desc&limit=10",
+            run.session
+        ),
+    )
+    .await?;
+    Ok(newest_terminal(array(&idles)?, since).cloned())
+}
+
+fn newest_terminal<'a>(messages: &'a [Value], since_ms: i64) -> Option<&'a Value> {
+    messages
+        .iter()
+        .find(|message| terminal_idle_at(message, since_ms))
+}
+
+fn terminal_idle_at(message: &Value, since_ms: i64) -> bool {
+    message["type"] == "idle"
+        && matches!(
+            message["outcome"].as_str(),
+            Some("succeeded" | "failed" | "interrupted")
+        )
+        && message["time"]["created"]
+            .as_i64()
+            .is_some_and(|created| created >= since_ms)
 }
 
 fn quote(value: &str) -> String {
@@ -723,5 +1135,52 @@ mod tests {
             verification_command(&check, "a1", 0).unwrap(),
             "cd '/a b' && '/usr/bin/printf' ''\\''; touch BAD; '\\''' # autocal-a1-0"
         );
+    }
+
+    #[test]
+    fn preflight_enforces_exit_status_and_stdout() {
+        let passing = crate::config::Preflight {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'state: ready\\n'".into()],
+            expected_exit: 0,
+            stdout_contains: vec!["state: ready".into()],
+        };
+        let result = run_preflight(&[passing]).unwrap();
+        assert_eq!(result[0]["passed"], true);
+        let failing = crate::config::Preflight {
+            program: "/usr/bin/false".into(),
+            args: vec![],
+            expected_exit: 0,
+            stdout_contains: vec![],
+        };
+        let result = run_preflight(&[failing]).unwrap();
+        assert_eq!(result[0]["passed"], false);
+        let wrong_output = crate::config::Preflight {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'no-daemon\\n'".into()],
+            expected_exit: 0,
+            stdout_contains: vec!["state: ready".into()],
+        };
+        let result = run_preflight(&[wrong_output]).unwrap();
+        assert_eq!(result[0]["passed"], false);
+    }
+
+    #[test]
+    fn terminal_lookup_tolerates_a_bounded_snapshot_window() {
+        let window = vec![
+            serde_json::json!({"id":"idle","type":"idle","outcome":"succeeded","time":{"created":500}}),
+            serde_json::json!({"id":"shell","type":"shell","time":{"created":400}}),
+        ];
+        assert_eq!(
+            newest_terminal(&window, 100).map(|message| message["id"].clone()),
+            Some(serde_json::json!("idle"))
+        );
+        // An idle created before this run started must not terminate it.
+        assert!(newest_terminal(&window, 501).is_none());
+        let non_terminal = vec![
+            serde_json::json!({"id":"a","type":"assistant","time":{"created":500}}),
+            serde_json::json!({"id":"b","type":"idle","outcome":null,"time":{"created":500}}),
+        ];
+        assert!(newest_terminal(&non_terminal, 100).is_none());
     }
 }

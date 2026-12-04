@@ -1,4 +1,4 @@
-use crate::calendar::{AccessRule, Calendar, Event, PatchError};
+use crate::calendar::{AccessRule, Attachment, Calendar, Event, PatchError};
 use crate::config::{Config, Project};
 use crate::gate::Gate;
 use rusqlite::{OptionalExtension, params};
@@ -22,6 +22,8 @@ pub(crate) struct Instruction {
     pub project: String,
     pub summary: String,
     pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 fn storage(error: impl std::fmt::Display) -> String {
@@ -30,12 +32,16 @@ fn storage(error: impl std::fmt::Display) -> String {
     "discovery_storage_failed".into()
 }
 
-fn instruction(event: &Event) -> Result<Instruction> {
+fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
     let summary = event.summary.trim();
-    let (project, title) = summary
-        .strip_prefix('[')
-        .and_then(|text| text.split_once(']'))
-        .ok_or("title_requires_registered_alias")?;
+    let (project, title) = if let Some(rest) = summary.strip_prefix('[') {
+        rest.split_once(']')
+            .ok_or("title_requires_registered_alias")?
+    } else if config.projects.contains_key(crate::config::DIRECT_ALIAS) {
+        (crate::config::DIRECT_ALIAS, summary)
+    } else {
+        return Err("title_requires_registered_alias".into());
+    };
     if title.trim().is_empty() {
         return Err("task_title_empty".into());
     }
@@ -57,11 +63,15 @@ fn instruction(event: &Event) -> Result<Instruction> {
     if text.trim().is_empty() {
         return Err("instruction_empty".into());
     }
+    if event.attachments.len() > crate::attachments::MAX_ATTACHMENTS {
+        return Err("too_many_attachments".into());
+    }
     Ok(Instruction {
         start_ms: event.start.milliseconds()?,
         project: project.into(),
         summary: title.trim().into(),
         text: text.trim().into(),
+        attachments: crate::attachments::normalize(&event.attachments),
     })
 }
 
@@ -128,7 +138,7 @@ pub(crate) fn validate<'a>(
     {
         return Err("event_source_not_allowed".into());
     }
-    let instruction = instruction(event)?;
+    let instruction = instruction(config, event)?;
     let project = config
         .projects
         .get(&instruction.project)

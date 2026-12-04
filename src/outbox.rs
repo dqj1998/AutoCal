@@ -63,8 +63,48 @@ pub(crate) fn summary(result: &Value) -> String {
         None => "Session: none; no session to take over.".into(),
     };
     let git = &result["git"];
+    let publish = &result["publish"];
+    let links: Vec<&str> = publish["checks"]
+        .as_array()
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|check| check["passed"] == true)
+                .filter_map(|check| check["url"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let published = if links.is_empty() {
+        String::new()
+    } else {
+        format!("\nPublished:\n{}", links.join("\n"))
+    };
+    let drafts = publish["drafts"].as_array().map_or(0, Vec::len);
+    let unpublished = if drafts > 0 {
+        format!("\nDrafts left: {drafts}")
+    } else {
+        String::new()
+    };
+    let preflight_line = result["preflight"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|check| check["passed"] != true))
+        .map(|check| {
+            let detail = check["stderr"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| check["stdout"].as_str())
+                .unwrap_or("");
+            let first = detail.lines().next().unwrap_or("").chars().take(200).collect::<String>();
+            format!(
+                "\nPreflight: {} exit {}: {}",
+                check["program"].as_str().unwrap_or("unavailable"),
+                check["exit"],
+                first
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "AutoCal {}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.\n{handoff}",
+        "AutoCal {}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.{published}{unpublished}{preflight_line}\n{handoff}",
         result["status"].as_str().unwrap_or("NEEDS_REVIEW"),
         result["reason"].as_str().unwrap_or("unknown"),
         result["checks"].as_array().map_or(0, Vec::len),
@@ -612,6 +652,7 @@ mod tests {
             state_directory: root.path().join("state"),
             allowed_writers: vec![],
             projects: std::collections::BTreeMap::new(),
+            direct: None,
             oauth: None,
             acceptance_window: None,
             handoff_regression: None,
