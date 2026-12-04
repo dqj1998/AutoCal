@@ -924,6 +924,28 @@ async fn data(app: &App, project: &Project, path: &str) -> std::result::Result<V
         .ok_or(Fault(StatusCode::BAD_GATEWAY, "missing lifecycle data"))
 }
 
+/// Reads lifecycle data, treating a 404 as "the location/session no longer
+/// exists" instead of a fault. Executor sessions outlive their workspaces when
+/// a run directory is removed; `/api/session/{id}/permission` then returns
+/// `LocationNotFoundError`, which must not block stopping every later run.
+async fn data_gone(
+    app: &App,
+    project: &Project,
+    path: &str,
+) -> std::result::Result<Option<Value>, Fault> {
+    match upstream(app, project, Method::GET, path, Bytes::new()).await {
+        Ok((_, bytes)) => {
+            let value = json_response(&bytes)?;
+            Ok(Some(value.get("data").cloned().ok_or(Fault(
+                StatusCode::BAD_GATEWAY,
+                "missing lifecycle data",
+            ))?))
+        }
+        Err(fault) if fault.0 == StatusCode::NOT_FOUND => Ok(None),
+        Err(fault) => Err(fault),
+    }
+}
+
 fn array(value: &Value) -> std::result::Result<&Vec<Value>, Fault> {
     value
         .as_array()
@@ -1030,34 +1052,52 @@ async fn quiesce(
             "unknown executor session; generation retained",
         ));
     }
-    for item in sessions {
+    'sessions: for item in sessions {
         let id = item_id(item)?;
-        let inbox = data(app, project, &format!("/api/session/{id}/inbox")).await?;
+        let Some(inbox) = data_gone(app, project, &format!("/api/session/{id}/inbox")).await?
+        else {
+            // A session whose location was removed cannot hold live work.
+            continue;
+        };
         for pending in array(&inbox)? {
             let pending = item_id(pending)?;
-            upstream(
+            if let Err(fault) = upstream(
                 app,
                 project,
                 Method::DELETE,
                 &format!("/api/session/{id}/inbox/{pending}"),
                 Bytes::new(),
             )
-            .await?;
+            .await
+            {
+                if fault.0 == StatusCode::NOT_FOUND {
+                    continue 'sessions;
+                }
+                return Err(fault);
+            }
         }
-        upstream(
+        if let Err(fault) = upstream(
             app,
             project,
             Method::POST,
             &format!("/api/session/{id}/interrupt"),
             Bytes::new(),
         )
-        .await?;
+        .await
+        {
+            if fault.0 == StatusCode::NOT_FOUND {
+                continue;
+            }
+            return Err(fault);
+        }
     }
     let query = match session {
         Some(session) => location_query(&session_directory(app, project, session).await?),
         None => location_query(&project.directory),
     };
-    let shells = data(app, project, &format!("/api/shell?{query}")).await?;
+    let shells = data_gone(app, project, &format!("/api/shell?{query}"))
+        .await?
+        .unwrap_or_else(|| json!([]));
     for shell in array(&shells)? {
         let id = item_id(shell)?;
         upstream(
@@ -1069,12 +1109,14 @@ async fn quiesce(
         )
         .await?;
     }
-    let mcp = data(app, project, &format!("/api/mcp?{query}")).await?;
-    let known = &project
+    let mcp = data_gone(app, project, &format!("/api/mcp?{query}"))
+        .await?
+        .unwrap_or_else(|| json!([]));
+    let known = project
         .supervisor
         .as_ref()
-        .ok_or_else(storage_fault)?
-        .mcp_servers;
+        .map(|supervisor| supervisor.mcp_servers.as_slice())
+        .unwrap_or(&[]);
     for server in array(&mcp)? {
         let name = server["name"]
             .as_str()
@@ -1101,20 +1143,31 @@ async fn quiesce(
         let mut empty = active.is_empty();
         for item in sessions {
             let id = item_id(item)?;
-            empty &=
-                array(&data(app, project, &format!("/api/session/{id}/inbox")).await?)?.is_empty();
-            empty &= array(&data(app, project, &format!("/api/session/{id}/permission")).await?)?
-                .is_empty();
+            let Some(inbox) = data_gone(app, project, &format!("/api/session/{id}/inbox")).await?
+            else {
+                continue;
+            };
+            empty &= array(&inbox)?.is_empty();
+            let Some(permission) =
+                data_gone(app, project, &format!("/api/session/{id}/permission")).await?
+            else {
+                continue;
+            };
+            empty &= array(&permission)?.is_empty();
         }
-        empty &= array(&data(app, project, &format!("/api/shell?{query}")).await?)?.is_empty();
-        empty &= array(&data(app, project, &format!("/api/mcp?{query}")).await?)?
-            .iter()
-            .all(|server| {
-                server["status"]["status"] == "disabled"
-                    && server["name"]
-                        .as_str()
-                        .is_some_and(|name| known.iter().any(|known| known == name))
-            });
+        let shells = data_gone(app, project, &format!("/api/shell?{query}"))
+            .await?
+            .unwrap_or_else(|| json!([]));
+        empty &= array(&shells)?.is_empty();
+        let mcp = data_gone(app, project, &format!("/api/mcp?{query}"))
+            .await?
+            .unwrap_or_else(|| json!([]));
+        empty &= array(&mcp)?.iter().all(|server| {
+            server["status"]["status"] == "disabled"
+                && server["name"]
+                    .as_str()
+                    .is_some_and(|name| known.iter().any(|known| known == name))
+        });
         if empty {
             return Ok(());
         }
@@ -1464,6 +1517,82 @@ mod tests {
             state["run"]["reason"],
             "interrupt_acknowledged_stop_unverified"
         );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn quiesce_skips_a_session_whose_location_disappeared() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("project");
+        fs::create_dir_all(directory.join(".git")).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let observed_directory = directory.clone();
+        let executor = Router::new()
+            .route(
+                "/api/info",
+                axum::routing::get(|| async { Json(json!({ "version": EXECUTOR_VERSION })) }),
+            )
+            .route(
+                "/api/session",
+                axum::routing::get(move || {
+                    let directory = observed_directory.clone();
+                    async move {
+                        Json(json!({ "data": [{
+                            "id": "ses_stale",
+                            "location": { "directory": directory }
+                        }]}))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_stale/inbox",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/session/ses_stale/interrupt",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/session/ses_stale/permission",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "_tag": "LocationNotFoundError" })),
+                    )
+                }),
+            )
+            .route(
+                "/api/session/active",
+                axum::routing::get(|| async { Json(json!({ "data": {} })) }),
+            )
+            .route(
+                "/api/shell",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/mcp",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, executor).await.unwrap() });
+        let (_, app) = prepare(
+            serde_json::from_value(json!({
+                "execution_mode": "trusted-account", "listen": "127.0.0.1:0",
+                "token": "synthetic-coordinator-token-32-characters",
+                "state_directory": temporary.path().join("state"),
+                "projects": { "demo": {
+                    "directory": directory, "executor_url": origin,
+                    "executor_password": "synthetic-password"
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::outbox::initialize(&app.gate.lock().unwrap()).unwrap();
+        let project = app.projects.get("demo").unwrap();
+        quiesce(&app, project, Some("ses_stale")).await.unwrap();
         server.abort();
         let _ = server.await;
     }
