@@ -555,8 +555,15 @@ async fn uncertain(
     reason: &str,
     evidence: &Value,
 ) -> std::result::Result<(), Fault> {
-    let result = json!({"run_id":run,"project":project,"session_id":session,"status":"NEEDS_REVIEW","reason":reason,
-        "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null});
+    let mut result = evidence.get("pending_result").cloned().unwrap_or_else(|| {
+        json!({"run_id":run,"project":project,"session_id":session,"status":"NEEDS_REVIEW","reason":reason,
+            "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null})
+    });
+    // Preserve the verified publish/artifact/git evidence gathered before the
+    // stop attempt; only the stop outcome is downgraded to NEEDS_REVIEW.
+    result["status"] = json!("NEEDS_REVIEW");
+    result["reason"] = json!(reason);
+    result["stop_verified"] = json!(false);
     finish(app, run, result).await
 }
 
