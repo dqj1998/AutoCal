@@ -39,7 +39,98 @@ refreshed. New repositories require a deliberate registry update.
 
 Use `/projects` in the **new** Bot to obtain the exact alias. Create an event
 in the existing AutoCal Calendar with title `[ALIAS] Task title`, a timed start,
-and task instructions in its description. Only that registered clone is selected.
+and task instructions in its description. Only that registered project is
+selected. A title without `[ALIAS]` is a **direct task** when the optional
+`direct` block is configured; its whole title becomes the task summary and no
+project entry is required. The description is passed to the executor as the
+task instructions (the
+`<!-- AutoCal:begin -->` report block, when present, is removed). Calendar
+attachments are downloaded before the session is created and their local paths
+are appended to the prompt; a missing or unreadable attachment rejects the run
+instead of letting the model invent its contents. Attachment downloads require
+the `drive.readonly` scope: existing tokens do not have it, so run
+`autocal auth login /absolute/private/config.json` once more after upgrading.
+Limits are 20 attachments, 50 MiB per file and 100 MiB total.
+
+### Direct tasks and per-run sandboxes
+
+Events without an alias need one optional `direct` block, not a project entry:
+
+```json
+{
+  "direct": {
+    "workspace": "/absolute/git/root/general",
+    "executor": { "url": "http://127.0.0.1:49200", "password": "REPLACE", "supervisor": { "executable": "/absolute/opencode", "runtime_directory": "/absolute/private/direct-runtime", "mcp_servers": [] }, "model": { "providerID": "openrouter", "id": "REPLACE" }, "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }, { "action": "*", "resource": "*", "effect": "allow" }] },
+    "verification_version": "direct-v1",
+    "verification": []
+  }
+}
+```
+
+The direct workspace must be an absolute Git root with at least one commit. It
+is registered internally as `autocal-direct` and gets one supervisor like any
+project. With the example's empty `verification`, a completed direct run is
+reported `UNVERIFIED`, never `SUCCEEDED`.
+
+Every direct run copies the workspace into `<state>/workspaces/<run_id>` and
+starts OpenCode with that copy as its session directory. Only tracked files plus
+untracked, non-ignored files are copied; `.gitignore`d files (secrets, build
+output, dependencies) are never copied. The source workspace is not modified.
+The run's session lives in that retained copy, not in the source workspace. The
+Bot's `/sessions` attachment accepts only a session whose directory is the
+selected project's registered directory, so a per-run sandbox session is
+rejected; use a session created in the source workspace for manual
+continuation.
+
+A named project can use the same isolation by setting `"sandbox": true`; this
+lets its `directory` point at the live source instead of a permanent clone.
+Sandboxed runs do not require a clean source worktree because the copy is
+isolated, but the task cannot see ignored files until they are committed or
+un-ignored. Sandbox directories are retained under `<state>/workspaces` for
+evidence; remove old ones with the normal retention cleanup. The same attachment
+rule applies to a named project with `"sandbox": true`.
+
+### Browser publishing runs
+
+A project or the `direct` block can opt into a publishing profile. It raises the
+run budget, checks the browser bridge before dispatch, and verifies published
+URLs instead of git statistics:
+
+```json
+{
+  "run_budget_seconds": 7200,
+  "preflight": [{
+    "program": "/absolute/node",
+    "args": ["/absolute/browser-doctor.mjs", "--json"],
+    "expected_exit": 0,
+    "stdout_contains": ["\"state\": \"ready\""]
+  }],
+  "publish": {
+    "result_file": "publish-result.json",
+    "expected_status": 200,
+    "url_contains": [],
+    "page_contains": []
+  }
+}
+```
+
+`run_budget_seconds` replaces the 15-minute default (range 60–86400). A failing
+preflight rejects the run before a session is created and reports the captured
+output. The executor is told to use BrowserSkill against the already-running,
+logged-in Chrome, and the supervisor exports a stable `BSK_SCOPE` so tabs can be
+closed when the run ends. The executor must write `publish-result.json` under
+its workspace:
+
+```json
+{"published":[{"platform":"medium","url":"https://..."}],"drafts":[]}
+```
+
+AutoCal fetches every URL independently, checks the status and optional
+`page_contains` strings, and requires `drafts` to be empty. A missing result,
+an unreachable URL, or leftover drafts is `UNVERIFIED`; only independently
+verified URLs with no reported drafts become `SUCCEEDED`. This profile does not
+replace per-site review of irreversible public actions.
+
 The deployment uses the approved OpenRouter model. Each generic project currently
 has only a `git diff --check HEAD` check and **empty task coverage**: successful
 execution remains `UNVERIFIED`, not `SUCCEEDED`, until meaningful project-specific
@@ -148,7 +239,10 @@ used for this implementation.
 OAuth is the selected authentication method, not a pending service-account
 decision. AutoCal supports the existing independent installed-client JSON and
 token set (`access_token`, `refresh_token`, epoch-seconds `expires_at`, `scope`,
-`token_type`). It never consults AgentCal's keychain. Files must be owned/private
+`token_type`). The interactive login requests `calendar.app.created`,
+`calendar.acls.readonly`, `openid`, `userinfo.email` and `drive.readonly`;
+calendar-only tokens remain valid, but attachment downloads fail closed until
+the Drive scope is granted. It never consults AgentCal's keychain. Files must be owned/private
 (0600), directories 0700, and execution must use an unchanged nonroot UID.
 The maintained `oauth2` library handles refresh and explicit PKCE/state loopback
 login. Refresh preserves omitted refresh tokens/scopes, uses atomic fsynced
@@ -240,7 +334,10 @@ In service mode executors start on demand, not during registry loading or Bot
 preflight, and stop after verified completion. Dormant readiness reports
 `executor_running: false` and no observed executor version; it is gateway
 readiness, not proof of a running backend. M0 diagnostic startup remains eager.
-The gateway accepts only known automatically created sessions in service mode.
+The gateway accepts only known automatically created sessions in service mode;
+manual `/sessions` attachment additionally requires the session directory to
+equal the selected project's registered directory, so per-run sandbox copies
+remain evidence rather than attachment targets.
 Dirty repositories reject automatic work, but verified-stopped original sessions
 remain available for manual continuation without cleaning user modifications.
 
@@ -278,7 +375,9 @@ unconfirmed, and usage/cost stays unknown rather than being reported as zero.
 
 Reports contain fixed structured fields, not source, raw model output or logs.
 Follow `/projects ALIAS`, `/sessions SESSION_ID`, `/history` in the independent
-opt-in Bot. Use the same session; do not repeat the Calendar task.
+opt-in Bot. `SESSION_ID` must belong to the selected project's registered
+directory; a per-run sandbox session is rejected, so use a session created in
+that directory. Do not repeat the Calendar task.
 The separate Bot service mode requires **both**
 `"deploymentMode": "service"` and the explicit `--service-approved` startup flag.
 The old bounded M0 startup still requires its one-shot permit, whose budget is
@@ -328,17 +427,26 @@ colors or kill an unrelated PID to clear a lease.
 autocal runs resolve RUN_ID --operator OPERATOR --reason REASON --evidence EVIDENCE \
   --confirm-run RUN_ID --confirm-stopped RUN_ID --config /absolute/private/config.json
 
+# After a resolved stop, independently verify a publish result and record success.
+autocal runs accept RUN_ID --operator OPERATOR --reason REASON --evidence EVIDENCE \
+  --confirm-run RUN_ID --confirm-verified RUN_ID --config /absolute/private/config.json
+
 # First create a NEW valid Calendar event yourself. Link it with two confirmations.
 autocal runs rerun OLD_RUN --event NEW_EVENT --operator OPERATOR \
   --confirm-original OLD_RUN --confirm-event NEW_EVENT --config /absolute/private/config.json
 ```
 
 Resolution requires an independently persisted supervisor stop receipt and
-retains the original result. Rerun records an audited idempotent relationship,
-never clears the old event or submits a prompt: the new event still passes
-normal source, time, claim, workspace and shared-lock gates. If an unknown
-generation cannot supply stop evidence, it remains blocked; this release has
-no assertion-based force-unlock escape hatch.
+retains the original result. `runs accept` requires the same stop receipt,
+re-fetches every URL in `publish-result.json`, requires an empty `drafts` list,
+then rewrites the result as `SUCCEEDED / operator_verified_publication` and
+queues one correction message on Telegram. It refuses missing, unreachable or
+content-mismatched URLs, and it never executes or resumes a session.
+Rerun records an audited idempotent relationship, never clears the old event or
+submits a prompt: the new event still passes normal source, time, claim,
+workspace and shared-lock gates. If an unknown generation cannot supply stop
+evidence, it remains blocked; this release has no assertion-based force-unlock
+escape hatch.
 
 A repaired wall clock can be re-anchored only with the service stopped, zero
 repository leases and **every owned generation already verified STOPPED**.

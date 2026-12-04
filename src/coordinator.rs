@@ -19,10 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "execution.rs"]
-mod execution;
+pub(crate) mod execution;
 
 const BODY_LIMIT: usize = 1024 * 1024;
-const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+// Executor message snapshots include tool outputs (PDF/image reads, logs), so a
+// 4 MiB cap rejects otherwise healthy long runs. Message reads below are
+// bounded to a small tail; this larger cap is a safety net for one large tool
+// result, not a reason to fetch the whole session.
+const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 const EXECUTOR_VERSION: &str = "2.4.3";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -735,16 +739,17 @@ async fn handle(
         let sessions = array(&sessions)?;
         let active = data(&app, project, "/api/session/active").await?;
         let inbox = data(&app, project, &format!("/api/session/{session}/inbox")).await?;
+        let directory = session_directory(&app, project, &session).await?;
         let shells = data(
             &app,
             project,
-            &format!("/api/shell?{}", location_query(project)),
+            &format!("/api/shell?{}", location_query(&directory)),
         )
         .await?;
         let mcp = data(
             &app,
             project,
-            &format!("/api/mcp?{}", location_query(project)),
+            &format!("/api/mcp?{}", location_query(&directory)),
         )
         .await?;
         let known = &project
@@ -932,13 +937,34 @@ fn item_id(value: &Value) -> std::result::Result<&str, Fault> {
         .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid lifecycle ID"))
 }
 
-fn location_query(project: &Project) -> String {
+fn location_query(directory: &Path) -> String {
     let mut query = reqwest::Url::parse("http://127.0.0.1").expect("literal URL");
-    query.query_pairs_mut().append_pair(
-        "location[directory]",
-        project.directory.to_str().unwrap_or(""),
-    );
+    query
+        .query_pairs_mut()
+        .append_pair("location[directory]", directory.to_str().unwrap_or(""));
     query.query().unwrap_or("").to_owned()
+}
+
+async fn session_directory(
+    app: &App,
+    project: &Project,
+    session: &str,
+) -> std::result::Result<PathBuf, Fault> {
+    let id = session.to_owned();
+    let stored = with_gate(app, move |gate| {
+        gate.connection()
+            .query_row(
+                "SELECT repository FROM known_sessions WHERE session=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| storage_fault())
+    })
+    .await?;
+    Ok(stored
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.directory.clone()))
 }
 
 async fn known_sessions(
@@ -947,11 +973,7 @@ async fn known_sessions(
     sessions: &[Value],
     session: Option<&str>,
 ) -> std::result::Result<bool, Fault> {
-    if sessions
-        .iter()
-        .any(|item| item["location"]["directory"].as_str() != project.directory.to_str())
-        || session.is_some_and(|id| !sessions.iter().any(|item| item["id"] == id))
-    {
+    if session.is_some_and(|id| !sessions.iter().any(|item| item["id"] == id)) {
         return Ok(false);
     }
     if app.schedule.is_none() {
@@ -960,17 +982,31 @@ async fn known_sessions(
                 .iter()
                 .all(|item| session.is_none_or(|id| item["id"] == id)));
     }
-    let ids = sessions
+    let expected = project.directory.to_str().unwrap_or("").to_owned();
+    let entries = sessions
         .iter()
-        .map(|item| item_id(item).map(str::to_owned))
+        .map(|item| {
+            Ok::<_, Fault>((
+                item_id(item)?.to_owned(),
+                item["location"]["directory"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            ))
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let directory = project.directory.clone();
     with_gate(app, move |gate| {
-        for id in ids {
-            let known:bool=gate.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM known_sessions WHERE session=?1 AND repository=?2)",
-                rusqlite::params![id,directory.to_str()],|r|r.get(0)).map_err(|_|storage_fault())?;
-            if !known {
+        for (id, directory) in entries {
+            let repository: Option<String> = gate
+                .connection()
+                .query_row(
+                    "SELECT repository FROM known_sessions WHERE session=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| storage_fault())?;
+            if directory != expected && repository.as_deref() != Some(directory.as_str()) {
                 return Ok(false);
             }
         }
@@ -1017,7 +1053,10 @@ async fn quiesce(
         )
         .await?;
     }
-    let query = location_query(project);
+    let query = match session {
+        Some(session) => location_query(&session_directory(app, project, session).await?),
+        None => location_query(&project.directory),
+    };
     let shells = data(app, project, &format!("/api/shell?{query}")).await?;
     for shell in array(&shells)? {
         let id = item_id(shell)?;
@@ -1193,30 +1232,17 @@ async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<
         {
             return Ok(());
         }
-        let mut completed = false;
-        if !run.stop_requested
+        let completed = if !run.stop_requested
             && let Some(inbox) = inbox
         {
-            let messages = data(
-                app,
-                project,
-                &format!("/api/session/{}/message?order=desc&limit=100", run.session),
-            )
-            .await?;
-            let messages = array(&messages)?;
-            if let Some(index) = messages.iter().position(|message| message["id"] == inbox) {
-                completed = messages[..index].iter().any(|message| {
-                    message["type"] == "idle"
-                        && matches!(
-                            message["outcome"].as_str(),
-                            Some("succeeded" | "failed" | "interrupted")
-                        )
-                        && message["time"]["created"]
-                            .as_i64()
-                            .is_some_and(|time| time >= run.started_at_ms)
-                });
-            }
-        }
+            // The full message timeline can contain multi-megabyte tool
+            // outputs. The idle-only fallback is bounded and sufficient here.
+            execution::terminal_idle(app, project, &run, Some(inbox.as_str()), &[])
+                .await?
+                .is_some()
+        } else {
+            false
+        };
         if run.stop_requested || completed {
             rotate(app, project, Some(&run.session), true).await?;
         }
@@ -1320,14 +1346,14 @@ fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
             let watchdog_stopping = stopping.clone();
             let watchdog_app = app.clone();
             let watchdog = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(100));
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     interval.tick().await;
                     if watchdog_stopping.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     if let Err(fault)=reconcile(&watchdog_app).await {
                         eprintln!("M0 lifecycle reconciliation failed; uncertain leases remain blocked");
                         eprintln!("AutoCal lifecycle reason: {}",fault.1);
-                        if let Some(config)=&watchdog_app.schedule {crate::ops::log(config,"lifecycle_reconciliation_failed_lease_retained");}
+                        if let Some(config)=&watchdog_app.schedule {crate::ops::log_detail(config,"lifecycle_reconciliation_failed_lease_retained",fault.1);}
                         let _=execution::fault(&watchdog_app).await;
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }

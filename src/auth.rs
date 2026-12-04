@@ -15,6 +15,12 @@ const SCOPES: [&str; 4] = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
 ];
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+const LOGIN_SCOPES: [&str; 5] = [SCOPES[0], SCOPES[1], SCOPES[2], SCOPES[3], DRIVE_SCOPE];
+
+fn has_scope(token: &TokenSet, scope: &str) -> bool {
+    token.scope.split_whitespace().any(|value| value == scope)
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +135,8 @@ impl Credentials {
             "configured": true, "expired": token.expires_at <= now()? + 60.0,
             "refresh_available": token.refresh_token.as_ref().is_some_and(|v| !v.is_empty()),
             "calendar_scopes_valid": true,
-            "note": "Testing-mode consent may expire after seven days; invalid_grant requires explicit login"
+            "drive_scope_valid": has_scope(&token, DRIVE_SCOPE),
+            "note": "Testing-mode consent may expire after seven days; invalid_grant requires explicit login; Calendar attachments require drive.readonly (run auth login again to grant it)"
         }))
     }
 
@@ -225,7 +232,7 @@ impl Credentials {
             .add_extra_param("access_type", "offline")
             .add_extra_param("prompt", "consent")
             .add_extra_param("include_granted_scopes", "false");
-        for scope in SCOPES {
+        for scope in LOGIN_SCOPES {
             request = request.add_scope(Scope::new(scope.into()));
         }
         let (url, state) = request.url();

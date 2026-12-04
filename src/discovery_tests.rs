@@ -36,6 +36,70 @@ fn acceptance_scope_cannot_be_removed_or_changed_on_restart() {
 }
 
 #[test]
+fn attachment_metadata_is_carried_into_the_instruction() {
+    let (_root, config, _ledger) = fixture();
+    let mut event = event("attachment", NOW);
+    event.attachments = vec![
+        crate::calendar::Attachment {
+            file_url: "https://drive.example/plan".into(),
+            title: "plan.pdf".into(),
+            mime_type: "application/pdf".into(),
+            file_id: "abc_123".into(),
+        },
+        crate::calendar::Attachment::default(),
+    ];
+    let (instruction, _) = validate(&config, &event).unwrap();
+    assert_eq!(instruction.attachments.len(), 1);
+    assert_eq!(instruction.attachments[0].file_id, "abc_123");
+    assert_eq!(instruction.attachments[0].title, "plan.pdf");
+}
+
+#[test]
+fn events_without_an_alias_route_to_the_direct_workspace() {
+    let (_root, mut config, _ledger) = fixture();
+    let mut direct = config.projects.get("demo").cloned().unwrap();
+    direct.sandbox = true;
+    config
+        .projects
+        .insert(crate::config::DIRECT_ALIAS.into(), direct);
+    let mut event = event("direct", NOW);
+    event.summary = "Write a generic report".into();
+    let (instruction, project) = validate(&config, &event).unwrap();
+    assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
+    assert_eq!(instruction.summary, "Write a generic report");
+    assert!(project.sandbox);
+}
+
+#[test]
+fn malformed_alias_still_requires_a_registered_alias() {
+    let (_root, mut config, _ledger) = fixture();
+    let direct = config.projects.get("demo").cloned().unwrap();
+    config
+        .projects
+        .insert(crate::config::DIRECT_ALIAS.into(), direct);
+    let mut event = event("malformed", NOW);
+    event.summary = "[demo Write a report".into();
+    assert!(
+        matches!(validate(&config, &event), Err(reason) if reason == "title_requires_registered_alias")
+    );
+}
+
+#[test]
+fn too_many_attachments_are_rejected_instead_of_silently_truncated() {
+    let (_root, config, _ledger) = fixture();
+    let mut event = event("attachments", NOW);
+    event.attachments = (0..=crate::attachments::MAX_ATTACHMENTS)
+        .map(|index| crate::calendar::Attachment {
+            file_url: format!("https://drive.example/{index}"),
+            title: format!("file-{index}.pdf"),
+            mime_type: "application/pdf".into(),
+            file_id: format!("id-{index}"),
+        })
+        .collect();
+    assert!(matches!(validate(&config, &event), Err(reason) if reason == "too_many_attachments"));
+}
+
+#[test]
 fn explicitly_marked_acceptance_event_cannot_execute_even_with_valid_project_and_source() {
     let (_root, config, _ledger) = fixture();
     let mut event = event("acceptance", NOW);
@@ -128,13 +192,18 @@ fn fixture() -> (tempfile::TempDir, Config, Ledger) {
         claimant: "test-machine".into(),
         state_directory: root.path().join("state"),
         allowed_writers: vec!["owner@example.com".into()],
+        direct: None,
         projects: BTreeMap::from([(
             "demo".into(),
             Project {
                 covered_instructions: vec![],
                 executor: None,
                 directory: repository.clone(),
+                sandbox: false,
                 verification_version: "v1".into(),
+                run_budget_seconds: 900,
+                preflight: vec![],
+                publish: None,
                 verification: vec![Verification {
                     program: "/usr/bin/true".into(),
                     args: vec![],

@@ -1,4 +1,4 @@
-use crate::calendar::{AccessRule, Calendar, Event, GoogleCalendar, Page, PatchError};
+use crate::calendar::{AccessRule, Attachment, Calendar, Event, GoogleCalendar, Page, PatchError};
 use crate::config::{Config, Result};
 use crate::discovery::{Ledger, claim_candidates, discover};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,18 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(crate) async fn download_attachment(
+        &self,
+        attachment: &Attachment,
+        destination: &Path,
+    ) -> Result<u64> {
+        match self {
+            Self::Google(client) => client.download_attachment(attachment, destination).await,
+            Self::Fixture(_) => Err("attachment_download_unsupported_synthetic".into()),
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+        }
+    }
+
     pub(crate) async fn connect(config: &Config, fixture: Option<&Path>) -> Result<Self> {
         match fixture {
             Some(path) => Ok(Self::Fixture(path.join("calendar.json"))),

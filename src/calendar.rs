@@ -2,7 +2,10 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -27,6 +30,8 @@ pub(crate) struct Event {
     #[serde(default)]
     pub attendees: Vec<Value>,
     #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
     pub private_copy: bool,
     #[serde(default = "default_type")]
     pub event_type: String,
@@ -36,6 +41,19 @@ pub(crate) struct Event {
 
 fn default_type() -> String {
     "default".into()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Attachment {
+    #[serde(default)]
+    pub file_url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_id: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -134,6 +152,7 @@ pub(crate) trait Calendar {
 pub(crate) struct GoogleCalendar {
     client: reqwest::Client,
     base: reqwest::Url,
+    drive: reqwest::Url,
     calendar: String,
     token: String,
 }
@@ -167,6 +186,7 @@ impl GoogleCalendar {
                 .build()
                 .map_err(|_| "calendar_client_unavailable")?,
             base: reqwest::Url::parse("https://www.googleapis.com/calendar/v3/").unwrap(),
+            drive: reqwest::Url::parse("https://www.googleapis.com/drive/v3/").unwrap(),
             calendar,
             token,
         })
@@ -180,6 +200,89 @@ impl GoogleCalendar {
             .extend(["calendars", &self.calendar])
             .extend(suffix);
         Ok(url)
+    }
+
+    pub(crate) async fn download_attachment(
+        &self,
+        attachment: &Attachment,
+        destination: &Path,
+    ) -> Result<u64> {
+        let file_id = attachment.file_id.trim();
+        if file_id.is_empty()
+            || file_id.len() > 256
+            || !file_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("attachment_file_id_invalid".into());
+        }
+        let mut url = self.drive.clone();
+        url.path_segments_mut()
+            .map_err(|_| "invalid_drive_origin")?
+            .pop_if_empty()
+            .extend(["files", file_id]);
+        url.query_pairs_mut()
+            .append_pair("alt", "media")
+            .append_pair("supportsAllDrives", "true");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|_| "attachment_client_unavailable")?;
+        let mut response = client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|_| "attachment_request_unknown")?;
+        match response.status().as_u16() {
+            200 => {}
+            401 | 403 => return Err("attachment_drive_scope_or_permission_denied".into()),
+            404 => return Err("attachment_not_found".into()),
+            429 => return Err("attachment_rate_limited".into()),
+            code => return Err(format!("attachment_http_{code}")),
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > crate::attachments::MAX_ATTACHMENT_BYTES as u64)
+        {
+            return Err("attachment_too_large".into());
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
+            .map_err(|_| "attachment_write_failed")?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut total = 0_u64;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    total = total.saturating_add(chunk.len() as u64);
+                    if total > crate::attachments::MAX_ATTACHMENT_BYTES as u64 {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(destination).await;
+                        return Err("attachment_too_large".into());
+                    }
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|_| "attachment_write_failed")?;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(destination).await;
+                    return Err("attachment_body_unknown".into());
+                }
+            }
+        }
+        file.sync_all()
+            .await
+            .map_err(|_| "attachment_sync_failed")?;
+        Ok(total)
     }
 
     async fn json(&self, request: reqwest::RequestBuilder) -> Result<Value> {
@@ -345,6 +448,65 @@ mod tests {
             .milliseconds()
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn attachment_download_uses_drive_media_and_writes_private_bytes() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{StatusCode, header};
+        use axum::response::Response;
+        use std::sync::{Arc, Mutex};
+
+        async fn handler(
+            State(requests): State<Arc<Mutex<Vec<String>>>>,
+            request: axum::extract::Request,
+        ) -> Response {
+            assert_eq!(
+                request.headers()["authorization"],
+                "Bearer synthetic-access-token"
+            );
+            requests.lock().unwrap().push(request.uri().to_string());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .body(Body::from("PDFDATA"))
+                .unwrap()
+        }
+
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().fallback(handler).with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut client = GoogleCalendar::new(
+            "calendar/id@example.com".into(),
+            "synthetic-access-token".into(),
+        )
+        .unwrap();
+        client.drive = reqwest::Url::parse(&format!("http://{address}/drive/v3/")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("plan.pdf");
+        let attachment = Attachment {
+            file_url: "https://drive.example/plan".into(),
+            title: "plan.pdf".into(),
+            mime_type: "application/pdf".into(),
+            file_id: "abc_123".into(),
+        };
+        assert_eq!(
+            client
+                .download_attachment(&attachment, &destination)
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"PDFDATA");
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("/drive/v3/files/abc_123?"));
+        assert!(seen[0].contains("alt=media"));
+        server.abort();
     }
 
     #[tokio::test]

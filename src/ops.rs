@@ -143,6 +143,67 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             audit(&ledger,id,operator,"resolve",reason,evidence)?;
             println!("{}",json!({"run_id":id,"resolved":true,"original_result_preserved":true,"stop_receipt_verified":true}));Ok(())
         }
+        [runs,action,id,rest @ ..] if runs=="runs" && action=="accept"=>{
+            let operator=option(rest,"--operator")?;
+            let operator_reason=option(rest,"--reason")?;
+            let evidence=option(rest,"--evidence")?;
+            if option(rest,"--confirm-run")?!=id || option(rest,"--confirm-verified")?!=id {
+                return Err("accept_requires_run_and_verification_confirmations".into());
+            }
+            let _lock=crate::supervisor::exclusive_lock(&config.state_directory).map_err(|_|"stop_service_before_accept")?;
+            ledger.gate.recover().map_err(|_|"supervisor_recovery_failed")?;
+            let stopped:bool=ledger.gate.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM completed_runs c WHERE c.run_id=?1)
+                 AND NOT EXISTS(SELECT 1 FROM coordinator_runs r WHERE r.run_id=?1)",[id],|r|r.get(0)).map_err(|_|"stop_evidence_query_failed")?;
+            if !stopped {return Err("no_independent_supervisor_stop_receipt_cannot_accept".into());}
+            let (result_text,run_evidence):(String,String)=ledger.gate.connection().query_row(
+                "SELECT s.result,s.evidence FROM scheduled_runs s WHERE s.run_id=?1",
+                [id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|"accepted_run_not_found")?;
+            let result:Value=serde_json::from_str(&result_text).map_err(|_|"run_result_invalid")?;
+            if result["status"]=="SUCCEEDED" {return Err("run_already_succeeded".into());}
+            let project=result["project"].as_str().ok_or("accepted_project_unknown")?.to_owned();
+            let run_evidence:Value=serde_json::from_str(&run_evidence).map_err(|_|"run_evidence_invalid")?;
+            let settings=config.projects.get(&project).ok_or("accepted_project_unknown")?;
+            let publish=settings.publish.as_ref().ok_or("project_has_no_publish_contract")?;
+            let workspace=run_evidence["workspace"].as_str().ok_or("run_workspace_missing")?;
+            let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"verification_runtime_failed")?;
+            let (publish_evidence,verify_reason)=runtime.block_on(async{
+                crate::coordinator::execution::review_publish(Path::new(workspace),publish).await
+            });
+            if let Some(reason)=verify_reason {return Err(format!("publish_verification_failed:{reason}"));}
+            let mut accepted=result.clone();
+            accepted["status"]=json!("SUCCEEDED");
+            accepted["reason"]=json!("operator_verified_publication");
+            accepted["stop_verified"]=json!(true);
+            accepted["publish"]=publish_evidence;
+            accepted["reviewed_by"]=json!(operator);
+            accepted["reviewed_at_ms"]=json!(time()?);
+            let now=time()?;
+            let tx=ledger.gate.connection().unchecked_transaction().map_err(|_|"accept_transaction_failed")?;
+            tx.execute("UPDATE scheduled_runs SET result=?2,updated_ms=?3 WHERE run_id=?1",
+                params![id,accepted.to_string(),now]).map_err(|_|"accept_result_failed")?;
+            tx.execute("UPDATE event_instances SET phase='SUCCEEDED',reason='operator_verified_publication' WHERE run_id=?1",
+                [id]).map_err(|_|"accept_phase_failed")?;
+            tx.execute("INSERT INTO operation_audit(run_id,operator,action,reason,evidence,at_ms) VALUES(?1,?2,'accept',?3,?4,?5)",
+                params![id,operator,operator_reason,evidence,now]).map_err(|_|"accept_audit_failed")?;
+            let next_part:i64=tx.query_row(
+                "SELECT coalesce(max(part),-1)+1 FROM delivery_outbox WHERE run_id=?1 AND channel='telegram'",
+                [id],|r|r.get(0)).map_err(|_|"accept_delivery_query_failed")?;
+            let event_id:String=tx.query_row(
+                "SELECT event_id FROM event_instances WHERE run_id=?1",[id],|r|r.get(0))
+                .map_err(|_|"accept_event_query_failed")?;
+            let calendar_part:i64=tx.query_row(
+                "SELECT coalesce(max(part),-1)+1 FROM delivery_outbox WHERE run_id=?1 AND channel='calendar'",
+                [id],|r|r.get(0)).map_err(|_|"accept_calendar_query_failed")?;
+            let text=crate::outbox::summary(&accepted);
+            tx.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,attempts,next_ms,payload) VALUES(?1,'calendar',?2,'PENDING',0,0,?3)",
+                params![id,calendar_part,json!({"event":event_id,"result":accepted.clone(),"summary":text.clone()}).to_string()])
+                .map_err(|_|"accept_calendar_delivery_failed")?;
+            tx.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,attempts,next_ms,payload) VALUES(?1,'telegram',?2,'PENDING',0,0,?3)",
+                params![id,next_part,json!({"method":"sendMessage","text":text}).to_string()]).map_err(|_|"accept_delivery_failed")?;
+            tx.commit().map_err(|_|"accept_commit_failed")?;
+            println!("{}",json!({"run_id":id,"accepted":true,"status":"SUCCEEDED","calendar_part":calendar_part,"telegram_part":next_part,"publish":accepted["publish"]}));Ok(())
+        }
         [runs,action,id,rest @ ..] if runs=="runs" && action=="rerun"=>{
             let event_id=option(rest,"--event")?;
             let operator=option(rest,"--operator")?;
@@ -273,9 +334,11 @@ fn install(config: &Config, config_file: &Path, directory: &Path) -> Result<()> 
         .canonicalize()
         .map_err(|_| "config_path_invalid")?;
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.autocal.scheduler</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>30</integer><key>ExitTimeOut</key><integer>90</integer><key>ProcessType</key><string>Background</string><key>WorkingDirectory</key><string>{}</string><key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.autocal.scheduler</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>30</integer><key>ExitTimeOut</key><integer>90</integer><key>ProcessType</key><string>Background</string><key>WorkingDirectory</key><string>{}</string><key>StandardOutPath</key><string>{}/service.stdout.log</string><key>StandardErrorPath</key><string>{}/service.stderr.log</string></dict></plist>\n",
         xml(&binary.to_string_lossy()),
         xml(&config_file.to_string_lossy()),
+        xml(&config.state_directory.to_string_lossy()),
+        xml(&config.state_directory.to_string_lossy()),
         xml(&config.state_directory.to_string_lossy())
     );
     let mut file = std::fs::OpenOptions::new()
@@ -315,11 +378,12 @@ fn cleanup(config: &Config, ledger: &Ledger) -> Result<()> {
         .map_err(|_|"cleanup_query_failed")?.query_map([before],|r|r.get::<_,String>(0))
         .map_err(|_|"cleanup_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"cleanup_query_failed")?;
     let mut count = 0;
+    let mut workspaces = 0;
     for run in runs {
         if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_cleanup_run_id".into());
         }
-        let directory = config.state_directory.join("artifacts").join(run);
+        let directory = config.state_directory.join("artifacts").join(&run);
         if let Ok(metadata) = std::fs::symlink_metadata(&directory) {
             if !metadata.is_dir() {
                 return Err("artifact_cleanup_symlink_refused".into());
@@ -327,15 +391,37 @@ fn cleanup(config: &Config, ledger: &Ledger) -> Result<()> {
             std::fs::remove_dir_all(directory).map_err(|_| "artifact_cleanup_failed")?;
             count += 1;
         }
+        let workspace = config.state_directory.join("workspaces").join(&run);
+        if let Ok(metadata) = std::fs::symlink_metadata(&workspace) {
+            if !metadata.is_dir() {
+                return Err("workspace_cleanup_symlink_refused".into());
+            }
+            std::fs::remove_dir_all(workspace).map_err(|_| "workspace_cleanup_failed")?;
+            workspaces += 1;
+        }
     }
     println!(
         "{}",
-        json!({"artifact_directories_removed":count,"ledger_retained":true,"unknown_or_failed_deliveries_retained":true})
+        json!({"artifact_directories_removed":count,"workspace_directories_removed":workspaces,"ledger_retained":true,"unknown_or_failed_deliveries_retained":true})
     );
     Ok(())
 }
 
 pub(crate) fn log(config: &Config, event: &str) {
+    write_log(
+        config,
+        json!({"at_ms":time().ok(),"event":event}),
+    );
+}
+
+pub(crate) fn log_detail(config: &Config, event: &str, detail: &str) {
+    write_log(
+        config,
+        json!({"at_ms":time().ok(),"event":event,"detail":detail}),
+    );
+}
+
+fn write_log(config: &Config, record: Value) {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_guard) = LOCK.lock() else {
         return;
@@ -371,7 +457,7 @@ pub(crate) fn log(config: &Config, event: &str) {
             .mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)?;
-        writeln!(file, "{}", json!({"at_ms":time().ok(),"event":event}))?;
+        writeln!(file, "{}", record)?;
         Ok(())
     })();
     if result.is_err() {

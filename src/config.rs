@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
+pub(crate) const DIRECT_ALIAS: &str = "autocal-direct";
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -15,6 +17,8 @@ pub(crate) struct Config {
     pub state_directory: PathBuf,
     pub allowed_writers: Vec<String>,
     pub projects: BTreeMap<String, Project>,
+    #[serde(default)]
+    pub direct: Option<Direct>,
     #[serde(default)]
     pub oauth: Option<crate::auth::Credentials>,
     #[serde(default)]
@@ -75,12 +79,79 @@ pub(crate) struct Model {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Project {
     pub directory: PathBuf,
+    #[serde(default)]
+    pub sandbox: bool,
     pub verification_version: String,
     pub verification: Vec<Verification>,
     #[serde(default)]
     pub covered_instructions: Vec<String>,
+    #[serde(default = "default_budget")]
+    pub run_budget_seconds: u64,
+    #[serde(default)]
+    pub preflight: Vec<Preflight>,
+    #[serde(default)]
+    pub publish: Option<Publish>,
     #[serde(default)]
     pub executor: Option<Executor>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Direct {
+    pub workspace: PathBuf,
+    pub executor: Executor,
+    #[serde(default = "direct_version")]
+    pub verification_version: String,
+    #[serde(default)]
+    pub verification: Vec<Verification>,
+    #[serde(default = "default_budget")]
+    pub run_budget_seconds: u64,
+    #[serde(default)]
+    pub preflight: Vec<Preflight>,
+    #[serde(default)]
+    pub publish: Option<Publish>,
+}
+
+fn direct_version() -> String {
+    "direct-v1".into()
+}
+
+fn default_budget() -> u64 {
+    900
+}
+
+/// A command run once before a run is dispatched. It lets a project refuse to
+/// start when the browser bridge or a site login is unavailable, instead of
+/// letting the executor improvise.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Preflight {
+    pub program: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub expected_exit: i32,
+    #[serde(default)]
+    pub stdout_contains: Vec<String>,
+}
+
+/// Publishing result contract. The executor writes `result_file` under its
+/// workspace; AutoCal fetches every published URL independently and never
+/// trusts the executor's own claim of success.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Publish {
+    pub result_file: PathBuf,
+    #[serde(default = "publish_status")]
+    pub expected_status: u16,
+    #[serde(default)]
+    pub url_contains: Vec<String>,
+    #[serde(default)]
+    pub page_contains: Vec<String>,
+}
+
+fn publish_status() -> u16 {
+    200
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -132,7 +203,7 @@ impl Config {
             || !alias(&self.claimant)
             || !self.state_directory.is_absolute()
             || self.allowed_writers.is_empty()
-            || self.projects.is_empty()
+            || (self.projects.is_empty() && self.direct.is_none())
             || self
                 .allowed_writers
                 .iter()
@@ -141,71 +212,29 @@ impl Config {
             return Err("invalid_calendar_identity_state_or_trust_config".into());
         }
         for (name, project) in &mut self.projects {
-            if !alias(name)
-                || !project.directory.is_absolute()
-                || project.verification_version.trim().is_empty()
-                || project.verification.is_empty()
-            {
+            if self.direct.is_some() && name == DIRECT_ALIAS {
+                continue;
+            }
+            if !alias(name) {
                 return Err("invalid_project_or_missing_verification".into());
             }
-            project.directory = project
-                .directory
-                .canonicalize()
-                .map_err(|_| "project_unavailable")?;
-            let git = fs::symlink_metadata(project.directory.join(".git"))
-                .map_err(|_| "git_root_required")?;
-            if !git.is_dir() {
-                return Err("gitdir_pointers_or_worktrees_unsupported".into());
-            }
-            let root = std::process::Command::new("/usr/bin/git")
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
-                .arg(&project.directory)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .map_err(|_| "git_root_check_failed")?;
-            if !root.status.success()
-                || Path::new(
-                    std::str::from_utf8(&root.stdout)
-                        .map_err(|_| "invalid_git_root")?
-                        .trim(),
-                )
-                .canonicalize()
-                .map_err(|_| "git_root_unavailable")?
-                    != project.directory
-            {
-                return Err("registered_directory_must_be_git_root".into());
-            }
-            for check in &mut project.verification {
-                if !check.program.is_absolute()
-                    || !check.program.is_file()
-                    || fs::metadata(&check.program)
-                        .map_err(|_| "verification_program_unavailable")?
-                        .permissions()
-                        .mode()
-                        & 0o111
-                        == 0
-                    || !check.directory.is_absolute()
-                    || !(0..=255).contains(&check.expected_exit)
-                    || check.args.iter().any(|arg| arg.contains('\0'))
-                    || check
-                        .artifacts
-                        .iter()
-                        .any(|item| item.kind != "png" || item.minimum == 0)
-                {
-                    return Err("invalid_verification_command_or_artifacts".into());
-                }
-                check.directory = check
-                    .directory
-                    .canonicalize()
-                    .map_err(|_| "verification_directory_unavailable")?;
-                if !check.directory.starts_with(&project.directory) {
-                    return Err("verification_directory_outside_repository".into());
-                }
-            }
+            validate_project(project, true)?;
+        }
+        if let Some(direct) = self.direct.clone() {
+            self.projects.remove(DIRECT_ALIAS);
+            let mut project = Project {
+                directory: direct.workspace,
+                sandbox: true,
+                verification_version: direct.verification_version,
+                verification: direct.verification,
+                covered_instructions: Vec::new(),
+                run_budget_seconds: direct.run_budget_seconds,
+                preflight: direct.preflight,
+                publish: direct.publish,
+                executor: Some(direct.executor),
+            };
+            validate_project(&mut project, false)?;
+            self.projects.insert(DIRECT_ALIAS.into(), project);
         }
         if let Some(oauth) = &self.oauth
             && (!oauth.client_file.is_absolute() || !oauth.token_file.is_absolute())
@@ -257,6 +286,114 @@ impl Config {
     }
 }
 
+fn validate_project(project: &mut Project, require_verification: bool) -> Result<()> {
+    if !project.directory.is_absolute() || project.verification_version.trim().is_empty() {
+        return Err("invalid_project_or_missing_verification".into());
+    }
+    if require_verification && project.verification.is_empty() && project.publish.is_none() {
+        return Err("invalid_project_or_missing_verification".into());
+    }
+    if !(60..=86_400).contains(&project.run_budget_seconds) {
+        return Err("invalid_run_budget".into());
+    }
+    for preflight in &project.preflight {
+        if !preflight.program.is_absolute()
+            || !preflight.program.is_file()
+            || fs::metadata(&preflight.program)
+                .map_err(|_| "preflight_program_unavailable")?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            || !(0..=255).contains(&preflight.expected_exit)
+            || preflight
+                .args
+                .iter()
+                .chain(preflight.stdout_contains.iter())
+                .any(|arg| arg.contains('\0'))
+        {
+            return Err("invalid_preflight_command".into());
+        }
+    }
+    if let Some(publish) = &project.publish {
+        let relative = publish.result_file.is_relative()
+            && !publish.result_file.as_os_str().is_empty()
+            && !publish
+                .result_file
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)));
+        if !relative
+            || !(200..=299).contains(&publish.expected_status)
+            || publish
+                .url_contains
+                .iter()
+                .chain(publish.page_contains.iter())
+                .any(|text| text.is_empty() || text.contains('\0'))
+        {
+            return Err("invalid_publish_contract".into());
+        }
+    }
+    project.directory = project
+        .directory
+        .canonicalize()
+        .map_err(|_| "project_unavailable")?;
+    let git =
+        fs::symlink_metadata(project.directory.join(".git")).map_err(|_| "git_root_required")?;
+    if !git.is_dir() {
+        return Err("gitdir_pointers_or_worktrees_unsupported".into());
+    }
+    let root = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .arg(&project.directory)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|_| "git_root_check_failed")?;
+    if !root.status.success()
+        || Path::new(
+            std::str::from_utf8(&root.stdout)
+                .map_err(|_| "invalid_git_root")?
+                .trim(),
+        )
+        .canonicalize()
+        .map_err(|_| "git_root_unavailable")?
+            != project.directory
+    {
+        return Err("registered_directory_must_be_git_root".into());
+    }
+    for check in &mut project.verification {
+        if !check.program.is_absolute()
+            || !check.program.is_file()
+            || fs::metadata(&check.program)
+                .map_err(|_| "verification_program_unavailable")?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            || !check.directory.is_absolute()
+            || !(0..=255).contains(&check.expected_exit)
+            || check.args.iter().any(|arg| arg.contains('\0'))
+            || check
+                .artifacts
+                .iter()
+                .any(|item| item.kind != "png" || item.minimum == 0)
+        {
+            return Err("invalid_verification_command_or_artifacts".into());
+        }
+        check.directory = check
+            .directory
+            .canonicalize()
+            .map_err(|_| "verification_directory_unavailable")?;
+        if !check.directory.starts_with(&project.directory) {
+            return Err("verification_directory_outside_repository".into());
+        }
+    }
+    Ok(())
+}
+
 fn alias(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -264,4 +401,61 @@ fn alias(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_workspace_is_registered_without_a_project_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("direct");
+        fs::create_dir(&workspace).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["init", "--quiet"])
+                .arg(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut config = Config {
+            execution_mode: "trusted-account".into(),
+            calendar_id: "calendar@example.com".into(),
+            claimant: "test".into(),
+            state_directory: root.path().join("state"),
+            allowed_writers: vec!["owner@example.com".into()],
+            projects: BTreeMap::new(),
+            direct: Some(Direct {
+                workspace,
+                executor: Executor {
+                    url: "http://127.0.0.1:49200".into(),
+                    password: "test".into(),
+                    supervisor: crate::supervisor::Config {
+                        executable: "/usr/bin/true".into(),
+                        runtime_directory: root.path().join("runtime"),
+                        mcp_servers: vec![],
+                    },
+                    model: Model {
+                        provider: "test".into(),
+                        id: "test".into(),
+                    },
+                    permissions: vec![],
+                },
+                verification_version: "direct-v1".into(),
+                verification: vec![],
+                run_budget_seconds: 900,
+                preflight: vec![],
+                publish: None,
+            }),
+            oauth: None,
+            service: None,
+            acceptance_window: None,
+            handoff_regression: None,
+        };
+        config.validate().unwrap();
+        assert!(config.projects.contains_key(DIRECT_ALIAS));
+        config.validate().unwrap();
+    }
 }

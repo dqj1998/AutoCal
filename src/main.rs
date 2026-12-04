@@ -3,6 +3,8 @@ mod acceptance;
 #[cfg(unix)]
 mod artifact;
 #[cfg(unix)]
+mod attachments;
+#[cfg(unix)]
 mod auth;
 #[cfg(unix)]
 mod calendar;
@@ -35,6 +37,8 @@ mod scheduler;
 mod supervisor;
 #[cfg(unix)]
 mod window;
+#[cfg(unix)]
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -203,6 +207,7 @@ fn main() -> ExitCode {
                  autocal install <package-directory> --config <private-config.json>\n\
                  autocal runs list|show <run-id> --config <private-config.json>\n\
                  autocal runs resolve <run-id> --operator NAME --reason REASON --evidence EVIDENCE --confirm-run ID --confirm-stopped ID --config FILE\n\
+                 autocal runs accept <run-id> --operator NAME --reason REASON --evidence EVIDENCE --confirm-run ID --confirm-verified ID --config FILE\n\
                  autocal runs rerun <run-id> --event NEW --operator NAME --confirm-original ID --confirm-event NEW --config FILE\n\
                  autocal m1 check|inspect <private-config.json>\n\
                  autocal m1 simulate <private-config.json> <fixture.json> <utc-ms>\n\

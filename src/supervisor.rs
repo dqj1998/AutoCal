@@ -1,7 +1,7 @@
 //! Trusted foreground lifecycle, not adversarial process containment.
 use crate::gate::Gate;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -10,6 +10,26 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// BrowserSkill scope owned by one supervised repository. Runs for a repository
+/// are serialized by the lease, so a stable scope lets the coordinator close
+/// every tab the executor opened when the run ends.
+pub(crate) fn browser_scope(repository: &Path) -> String {
+    let name: String = repository
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "autocal-{}",
+        if name.is_empty() { "project" } else { &name }
+    )
+}
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +48,7 @@ struct Identity {
     start: String,
 }
 
-fn snapshot() -> Result<BTreeMap<u32, Identity>> {
+fn snapshot_once() -> Result<BTreeMap<u32, Identity>> {
     let output = Command::new("/bin/ps")
         .env("LC_ALL", "C")
         .args(["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
@@ -38,10 +58,16 @@ fn snapshot() -> Result<BTreeMap<u32, Identity>> {
     }
     let mut processes = BTreeMap::new();
     for line in std::str::from_utf8(&output.stdout)?.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 9 {
+        if fields.len() < 9 {
             return Err("ambiguous process identity".into());
         }
+        // pid, ppid, pgid and stat are single tokens; the remaining fields are
+        // the five-part start time. Joining them tolerates extra spacing or a
+        // future `ps` change that adds a token without losing the identity.
         processes.insert(
             fields[0].parse()?,
             Identity {
@@ -53,6 +79,18 @@ fn snapshot() -> Result<BTreeMap<u32, Identity>> {
         );
     }
     Ok(processes)
+}
+
+fn snapshot() -> Result<BTreeMap<u32, Identity>> {
+    match snapshot_once() {
+        Ok(processes) => Ok(processes),
+        Err(first) => {
+            // A single `ps` failure must not abort a long-running generation.
+            // Retry once before reporting the fault to the watchdog.
+            std::thread::sleep(Duration::from_millis(50));
+            snapshot_once().map_err(|_| first)
+        }
+    }
 }
 
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
@@ -186,11 +224,23 @@ impl Supervisor {
             private_directory(&directory)?;
             command.env(variable, directory);
         }
+        // BrowserSkill publishes its daemon socket under the login home. The
+        // executor keeps an isolated HOME, so point only the BrowserSkill
+        // control directory at the user's daemon; browser tasks then attach to
+        // the already-running Chrome instead of launching one.
+        if let Some(home) = std::env::var_os("HOME") {
+            let bsk_home = Path::new(&home).join(".bsk");
+            if bsk_home.is_dir() {
+                command.env("BSK_HOME", bsk_home);
+            }
+        }
         command
             .env("OPENCODE_SERVER_PASSWORD", password)
             .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env("BSK_SCOPE", browser_scope(repository));
+        command
             .args([
                 "serve",
                 "--hostname",
@@ -245,10 +295,10 @@ impl Supervisor {
     }
 
     pub(crate) fn observe(&mut self, gate: &Gate) -> Result<()> {
+        // `scan` sets `fault` only for a confirmed change of the main process
+        // identity. Transient process-inspection errors stay recoverable and are
+        // reported to the watchdog instead of poisoning the generation forever.
         let result = self.scan();
-        if result.is_err() {
-            self.fault = true;
-        }
         gate.generation_observed(
             &self.generation,
             self.pid(),
@@ -259,14 +309,68 @@ impl Supervisor {
     }
 
     fn scan(&mut self) -> Result<()> {
-        let live = snapshot()?;
-        for (&pid, identity) in &self.known {
-            if let Some(current) = live.get(&pid)
-                && (identity.start != current.start || identity.group != current.group)
-            {
-                return Err("known PID identity changed; no signalling or release".into());
+        let mut live = snapshot()?;
+        let main = self.pid();
+        if let Some(known) = self.known.get(&main)
+            && live.get(&main).is_some_and(|current| {
+                current.start != known.start || current.group != known.group
+            })
+        {
+            // The unreaped direct child reserves its PID, so a main identity
+            // mismatch is either a rare inspection glitch or a genuine problem.
+            // Confirm with a second snapshot before quarantining the generation.
+            let confirm = snapshot()?;
+            if confirm.get(&main).is_some_and(|current| {
+                current.start == known.start && current.group == known.group
+            }) {
+                live = confirm;
             }
         }
+        let referenced: BTreeSet<u32> = self
+            .known
+            .iter()
+            .filter(|(pid, identity)| identity.parent != **pid)
+            .map(|(_, identity)| identity.parent)
+            .collect();
+        let mut retained = BTreeMap::new();
+        for (&pid, identity) in &self.known {
+            match live.get(&pid) {
+                Some(current)
+                    if current.start == identity.start && current.group == identity.group =>
+                {
+                    retained.insert(pid, identity.clone());
+                }
+                Some(_) if pid == main => {
+                    // A confirmed change of the supervised child itself is not
+                    // explainable by normal descendant churn. Quarantine it so
+                    // no signal can reach an unrelated process.
+                    self.fault = true;
+                    return Err("main process identity changed; no signalling or release".into());
+                }
+                Some(current) => {
+                    // A descendant PID can be reused by an unrelated process
+                    // (especially during heavy browser/tool churn) or a child
+                    // can move to a different process group. Neither makes the
+                    // whole run unsafe: the old process is gone or no longer
+                    // addressable. Prune the entry instead of aborting.
+                    eprintln!(
+                        "AutoCal supervisor pruned descendant pid {pid} (start {:?} -> {:?}, group {} -> {})",
+                        identity.start, current.start, identity.group, current.group
+                    );
+                }
+                None if pid == main || referenced.contains(&pid) => {
+                    // Keep the main identity and any dead parent that still
+                    // anchors a live or recorded descendant chain.
+                    retained.insert(pid, identity.clone());
+                }
+                None => {
+                    // Dead leaf descendants cannot be signalled or escape; prune
+                    // them so a multi-hour browser run does not accumulate
+                    // thousands of stale PIDs.
+                }
+            }
+        }
+        self.known = retained;
         loop {
             let mut changed = false;
             for (&pid, identity) in &live {
@@ -294,6 +398,24 @@ impl Supervisor {
         Ok(())
     }
 
+    fn owned_groups(&self) -> BTreeSet<u32> {
+        let main = self.pid();
+        let mut groups = BTreeSet::new();
+        groups.insert(main);
+        for identity in self.known.values() {
+            if identity.group <= 1 {
+                continue;
+            }
+            if identity.group == main
+                || identity.parent == main
+                || self.known.contains_key(&identity.parent)
+            {
+                groups.insert(identity.group);
+            }
+        }
+        groups
+    }
+
     pub(crate) fn stop(&mut self, gate: &Gate) -> Result<Stopped> {
         self.observe(gate)?;
         if self.fault || self.stopped {
@@ -302,18 +424,28 @@ impl Supervisor {
         gate.generation_stopping(&self.generation)?;
         // Never reap the group leader before the last signal: its reserved PID
         // prevents this group ID from being recycled under an unrelated process.
-        let group = rustix::process::Pid::from_raw(self.pid() as i32).ok_or("invalid child PID")?;
         for signal in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
-            if snapshot()?
-                .values()
-                .all(|identity| identity.group != self.pid() || identity.state.starts_with('Z'))
-            {
+            let live = snapshot()?;
+            let active: Vec<u32> = self
+                .owned_groups()
+                .into_iter()
+                .filter(|group| {
+                    live.values().any(|identity| {
+                        identity.group == *group && !identity.state.starts_with('Z')
+                    })
+                })
+                .collect();
+            if active.is_empty() {
                 break;
             }
-            match rustix::process::kill_process_group(group, signal) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(error) => {
-                    return Err(format!("owned group signal {signal:?} failed: {error}").into());
+            for group in active {
+                let group = rustix::process::Pid::from_raw(group as i32)
+                    .ok_or("invalid owned process group")?;
+                match rustix::process::kill_process_group(group, signal) {
+                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                    Err(error) => {
+                        return Err(format!("owned group signal {signal:?} failed: {error}").into());
+                    }
                 }
             }
             let until = Instant::now() + Duration::from_millis(800);
@@ -333,7 +465,8 @@ impl Supervisor {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let live = snapshot()?;
-            if live.values().all(|identity| identity.group != self.pid())
+            let groups = self.owned_groups();
+            if live.values().all(|identity| !groups.contains(&identity.group))
                 && self.known.keys().all(|pid| !live.contains_key(pid))
             {
                 return Ok(Stopped {
@@ -536,5 +669,68 @@ mod tests {
         reopened.recover().unwrap();
         assert_eq!(reopened.inspect(&repository).unwrap()["blocked"], true);
         assert!(reopened.begin_generation(&repository).is_err());
+    }
+
+    #[test]
+    fn reused_or_dead_descendant_pids_are_pruned_without_faulting() {
+        let (_root, gate, mut owner) = fixture("exec sleep 60");
+        let mut unrelated = Command::new("/bin/sleep").arg("2").spawn().unwrap();
+        let live = snapshot().unwrap();
+        assert!(!owner.known.contains_key(&unrelated.id()));
+        let mut reused = live.get(&unrelated.id()).unwrap().clone();
+        reused.start = "reused-pid".into();
+        owner.known.insert(unrelated.id(), reused);
+        let dead = 999_999_u32;
+        if !live.contains_key(&dead) {
+            owner.known.insert(
+                dead,
+                Identity {
+                    parent: dead,
+                    group: dead,
+                    state: "R".into(),
+                    start: "dead".into(),
+                },
+            );
+        }
+        assert!(owner.observe(&gate).is_ok());
+        assert!(!owner.known.contains_key(&unrelated.id()));
+        assert!(!owner.known.contains_key(&dead));
+        unrelated.kill().unwrap();
+        let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn regrouped_descendant_is_pruned_without_faulting() {
+        let (_root, gate, mut owner) = fixture("exec sleep 60");
+        let mut unrelated = Command::new("/bin/sleep").arg("2").spawn().unwrap();
+        let live = snapshot().unwrap();
+        let mut moved = live.get(&unrelated.id()).unwrap().clone();
+        // Same live process, but the recorded identity claims it belonged to
+        // the supervised private group. This previously faulted the run.
+        moved.group = owner.pid();
+        owner.known.insert(unrelated.id(), moved);
+        assert!(owner.observe(&gate).is_ok());
+        assert!(!owner.known.contains_key(&unrelated.id()));
+        unrelated.kill().unwrap();
+        let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn stop_signals_each_confirmed_owned_process_group() {
+        let (_root, gate, mut owner) = fixture("exec sleep 60");
+        let mut separate = Command::new("/bin/sleep").arg("60").process_group(0).spawn().unwrap();
+        let identity = snapshot().unwrap()[&separate.id()].clone();
+        owner.known.insert(
+            separate.id(),
+            Identity {
+                parent: owner.pid(),
+                ..identity
+            },
+        );
+        let waiter = std::thread::spawn(move || {
+            let _ = separate.wait();
+        });
+        let _proof = owner.stop(&gate).unwrap();
+        waiter.join().unwrap();
     }
 }
