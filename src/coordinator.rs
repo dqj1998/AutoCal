@@ -173,6 +173,10 @@ fn prepare_service(
     let state_lock = supervisor::exclusive_lock(&config.state_directory)?;
     let gate = Gate::open(&config.state_directory)?;
     gate.recover()?;
+    // The supervised prompt path resolves a session location through
+    // `known_sessions`, so the schema must exist even for the M0 coordinator
+    // that never dispatches Calendar runs.
+    crate::outbox::initialize(&gate)?;
     let mut owned = BTreeMap::new();
     for project in supervised.into_iter().filter(|_| schedule.is_none()) {
         if !owned.contains_key(&project.directory) {
