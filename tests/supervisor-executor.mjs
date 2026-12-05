@@ -43,6 +43,10 @@ const server = createServer(async (request, response) => {
   if (url.pathname === "/api/session/active") return reply({ data: child || existsSync("ambiguous") ? { ses_fixture: {} } : {} });
   if (url.pathname === "/api/session") return reply({ data: [session] });
   if (url.pathname === "/api/session/ses_fixture") return reply({ data: session });
+  if (url.pathname.startsWith("/api/session/ses_fixture/message/")) {
+    const message = state.messages.find((item) => item.id === decodeURIComponent(url.pathname.split("/").at(-1)));
+    return message ? reply({ data: message }) : reply({}, 404);
+  }
   if (url.pathname.endsWith("/message")) return reply({ data: url.searchParams.get("order") === "desc" ? [...state.messages].reverse() : state.messages });
   if (url.pathname.endsWith("/inbox") || url.pathname.endsWith("/permission") || url.pathname === "/api/shell" || url.pathname === "/api/mcp") return reply({ data: [] });
   if (url.pathname.endsWith("/interrupt")) { await stop(); return reply({ interrupted: true }); }

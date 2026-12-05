@@ -48,7 +48,7 @@ export async function supervisedFixture(executable, mcpServers = []) {
   }
   async function json(route, options) {
     const response = await request(route, options);
-    assert.ok(response.ok, `${route}: HTTP ${response.status}: ${await response.clone().text()}`);
+    assert.ok(response.ok, `${route}: HTTP ${response.status}: ${await response.clone().text()}\n${diagnostics}`);
     return response.json();
   }
   async function ready() {
