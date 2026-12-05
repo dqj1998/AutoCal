@@ -40,6 +40,12 @@ fn read_at(directory: &Path, file: &str, limit: usize) -> Result<Vec<u8>> {
     if !directory.is_absolute() {
         return Err("artifact_absolute_directory_required".into());
     }
+    // The run directory is chosen by AutoCal, but its prefix can legitimately be
+    // a symlink (macOS `/var` -> `/private/var`). Resolve that prefix once, then
+    // still walk every component without following links.
+    let directory = directory
+        .canonicalize()
+        .map_err(|_| "artifact_directory_invalid")?;
     for component in directory.components() {
         match component {
             std::path::Component::RootDir => {}

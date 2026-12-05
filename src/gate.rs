@@ -41,6 +41,21 @@ impl Gate {
         &self.0
     }
 
+    /// Leases and generations are keyed by the canonical repository path.
+    /// Callers can still hold an equivalent path with symlinked prefixes (for
+    /// example macOS `/var` -> `/private/var`), so every lookup resolves it the
+    /// same way `acquire` does. A vanished path falls back to the given form so
+    /// inspection of removed repositories still reports the stored state.
+    fn repository_key(repository: &Path) -> Result<String> {
+        let resolved = repository
+            .canonicalize()
+            .unwrap_or_else(|_| repository.to_path_buf());
+        resolved
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "repository path must be UTF-8".into())
+    }
+
     pub(crate) fn fault_clock(&self) -> Result<()> {
         self.0.execute(
             "INSERT INTO coordinator_clock (id, high_water_ms, faulted) VALUES (1, 0, 1)
@@ -234,7 +249,8 @@ impl Gate {
     }
 
     pub(crate) fn inspect(&self, repository: &Path) -> Result<serde_json::Value> {
-        let key = repository.to_str().ok_or("repository path must be UTF-8")?;
+        let key = Self::repository_key(repository)?;
+        let key = key.as_str();
         let blocked: bool = self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM repository_leases WHERE repository = ?1)",
             [key],
@@ -301,11 +317,7 @@ impl Gate {
         self.0.execute(
             "UPDATE coordinator_runs SET phase = 'NEEDS_REVIEW', reason = ?3
              WHERE repository = ?1 AND session = ?2 AND stop_requested = 0",
-            params![
-                repository.to_str().ok_or("repository path must be UTF-8")?,
-                session,
-                reason
-            ],
+            params![Self::repository_key(repository)?, session, reason],
         )?;
         Ok(())
     }
@@ -315,10 +327,7 @@ impl Gate {
             "UPDATE coordinator_runs SET phase = 'NEEDS_REVIEW',
              reason = 'interrupt_intent_persisted', stop_requested = 1
              WHERE repository = ?1 AND session = ?2",
-            params![
-                repository.to_str().ok_or("repository path must be UTF-8")?,
-                session
-            ],
+            params![Self::repository_key(repository)?, session],
         )?;
         Ok(())
     }
@@ -333,7 +342,7 @@ impl Gate {
             "UPDATE coordinator_runs SET reason = ?3
              WHERE repository = ?1 AND session = ?2 AND stop_requested = 1",
             params![
-                repository.to_str().ok_or("repository path must be UTF-8")?,
+                Self::repository_key(repository)?,
                 session,
                 if acknowledged {
                     "interrupt_acknowledged_stop_unverified"
@@ -378,17 +387,18 @@ impl Gate {
     }
 
     pub(crate) fn begin_generation(&self, repository: &Path) -> Result<String> {
+        let repository = Self::repository_key(repository)?;
         let transaction = self.0.unchecked_transaction()?;
         let pending: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM supervisor_generations WHERE repository = ?1 AND phase != 'STOPPED')",
-            [repository.to_str().ok_or("invalid repository")?], |row| row.get(0))?;
+            [&repository], |row| row.get(0))?;
         if pending {
             return Err("unverified prior generation; restart quarantined".into());
         }
         let generation: String =
             transaction.query_row("SELECT lower(hex(randomblob(32)))", [], |row| row.get(0))?;
         transaction.execute("INSERT INTO supervisor_generations(generation, repository, phase) VALUES (?1, ?2, 'STARTING')",
-            params![generation, repository.to_str().ok_or("invalid repository")?])?;
+            params![generation, repository])?;
         transaction.commit()?;
         Ok(generation)
     }
@@ -399,11 +409,12 @@ impl Gate {
         runtime: &Path,
         executable: &Path,
     ) -> Result<bool> {
+        let repository = Self::repository_key(repository)?;
         let binding: Option<(String, String)> = self
             .0
             .query_row(
                 "SELECT runtime, executable FROM supervisor_runtimes WHERE repository = ?1",
-                [repository.to_str().ok_or("invalid repository")?],
+                [&repository],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -415,7 +426,7 @@ impl Gate {
             }
             return Ok(self.0.query_row(
                 "SELECT EXISTS(SELECT 1 FROM supervisor_generations WHERE repository = ?1)",
-                [repository.to_str().ok_or("invalid repository")?],
+                [&repository],
                 |row| row.get(0),
             )?);
         }
@@ -432,7 +443,7 @@ impl Gate {
             "INSERT INTO supervisor_runtimes(repository, runtime, executable) VALUES (?1, ?2, ?3)
                  ON CONFLICT(repository) DO NOTHING",
             params![
-                repository.to_str().ok_or("invalid repository")?,
+                Self::repository_key(repository)?,
                 runtime.to_str().ok_or("invalid runtime")?,
                 executable.to_str().ok_or("invalid executable")?
             ],
@@ -465,7 +476,7 @@ impl Gate {
                run_id = (SELECT run_id FROM coordinator_runs WHERE repository = ?2),
                lease_token = (SELECT token FROM repository_leases WHERE repository = ?2)
              WHERE generation = ?1 AND repository = ?2 AND phase = 'RUNNING' AND run_id IS NULL",
-            params![generation, repository.to_str().ok_or("invalid repository")?],
+            params![generation, Self::repository_key(repository)?],
         )?;
         if updated != 1 {
             return Err("generation cannot bind run".into());
@@ -515,18 +526,18 @@ impl Gate {
 
     pub(crate) fn finish_generation(&self, stopped: &crate::supervisor::Stopped) -> Result<()> {
         let transaction = self.0.unchecked_transaction()?;
-        let repository = stopped.repository.to_str().ok_or("invalid repository")?;
+        let repository = Self::repository_key(&stopped.repository)?;
         let (run, token): (Option<String>, Option<String>) = transaction.query_row(
             "SELECT run_id, lease_token FROM supervisor_generations
              WHERE generation = ?1 AND repository = ?2 AND phase = 'STOPPING' AND quiescent = 1",
-            params![stopped.generation, repository],
+            params![stopped.generation, &repository],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if let (Some(run), Some(token)) = (&run, &token) {
             let deleted = transaction.execute(
                 "DELETE FROM repository_leases WHERE repository = ?1 AND token = ?2
                  AND EXISTS(SELECT 1 FROM coordinator_runs WHERE repository = ?1 AND run_id = ?3)",
-                params![repository, token, run],
+                params![&repository, token, run],
             )?;
             if deleted != 1 {
                 return Err("stale generation/run/lease proof".into());
