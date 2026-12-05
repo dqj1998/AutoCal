@@ -26,11 +26,12 @@ function fixturePNG() {
 
 if (process.argv.includes("--version")) { console.log("2.4.3"); process.exit(0); }
 const file = join(process.env.XDG_DATA_HOME, "synthetic-service.json");
-const state = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { sessions: [], prompts: 0, shells: 0 };
+const state = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { sessions: [], prompts: 0, shells: 0, shellDeletes: 0 };
 const save = () => writeFileSync(file, JSON.stringify(state));
 const children = new Set();
 const timers = new Set();
 const active = {};
+const leftovers = new Map();
 const id = (prefix) => prefix + randomUUID().replaceAll("-", "");
 async function stop() {
   for (const timer of timers) clearTimeout(timer);
@@ -62,7 +63,14 @@ const server = createServer(async (request, response) => {
     }
     return reply({ data: state.sessions.map(({ messages, ...session }) => session) });
   }
-  if (url.pathname === "/api/shell" || url.pathname === "/api/mcp") return reply({ data: [] });
+  if (url.pathname === "/api/shell") return reply({ data: [...leftovers.values()] });
+  if (url.pathname.startsWith("/api/shell/") && request.method === "DELETE") {
+    const shellID = decodeURIComponent(url.pathname.slice("/api/shell/".length));
+    if (!leftovers.delete(shellID)) return reply({}, 404);
+    state.shellDeletes = (state.shellDeletes ?? 0) + 1; save();
+    return reply({}, 204);
+  }
+  if (url.pathname === "/api/mcp") return reply({ data: [] });
   const session = state.sessions.find((session) => url.pathname.startsWith(`/api/session/${session.id}`));
   if (!session) return reply({}, 404);
   if (url.pathname.endsWith("/message")) return reply({ data: [...session.messages].reverse() });
@@ -86,6 +94,11 @@ const server = createServer(async (request, response) => {
         writeFileSync(join(directory, "artifacts.json"), JSON.stringify(["screen.png"]));
       }
       delete active[session.id];
+      if (text.includes("fixture leftover shell")) {
+        const shellId = id("sh_");
+        leftovers.set(shellId, { id: shellId, status: "running", command: "sleep 3600",
+          metadata: { sessionID: session.id }, time: { started: Date.now() }, pid: 99999 });
+      }
       session.messages.push({ id: id("msg_"), type: "idle", outcome: "succeeded", time: { created: Date.now() } });
       save();
     }, text.includes("fixture slow") ? 1800 : 150);

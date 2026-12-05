@@ -849,18 +849,38 @@ pub(super) async fn reconcile(
             return Ok(true);
         }
         let active = data(app, project, "/api/session/active").await?;
-        let shells = data(
+        let pending = data(app, project, &format!("/api/session/{}/inbox", run.session)).await?;
+        if !active.as_object().is_some_and(|v| v.is_empty()) || !array(&pending)?.is_empty() {
+            return Ok(true);
+        }
+        // The turn is over, so any shell still registered for this workspace is
+        // abandoned background work (forbidden by the run contract). Waiting for
+        // it can block finalization forever, e.g. a grep left running over a
+        // large tree. Terminate it, keep the evidence and verify the delivered
+        // work instead of holding the lease open indefinitely.
+        let shells = data_gone(
             app,
             project,
             &format!("/api/shell?{}", location_query(&workspace)),
         )
-        .await?;
-        let pending = data(app, project, &format!("/api/session/{}/inbox", run.session)).await?;
-        if !active.as_object().is_some_and(|v| v.is_empty())
-            || !array(&shells)?.is_empty()
-            || !array(&pending)?.is_empty()
-        {
-            return Ok(true);
+        .await?
+        .unwrap_or_else(|| json!([]));
+        let shells = array(&shells)?;
+        if !shells.is_empty() {
+            let leftover: Vec<Value> = shells
+                .iter()
+                .map(|shell| {
+                    json!({
+                        "id": shell["id"],
+                        "command": shell["command"],
+                        "pid": shell["pid"],
+                        "started_ms": shell["time"]["started"]
+                    })
+                })
+                .collect();
+            close_shells(app, project, &location_query(&workspace)).await?;
+            evidence["leftover_shells"] = json!(leftover);
+            save(app, &run.run_id, "EXECUTING", &evidence).await?;
         }
         let settings = app
             .schedule
