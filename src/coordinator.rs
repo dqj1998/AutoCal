@@ -1037,6 +1037,31 @@ async fn known_sessions(
     .await
 }
 
+/// Terminates every shell command still registered for one executor location.
+/// Shells outlive an idle session when the model abandons background work, so
+/// both the stop path and the run finalizer have to close them explicitly.
+async fn close_shells(
+    app: &App,
+    project: &Project,
+    query: &str,
+) -> std::result::Result<(), Fault> {
+    let shells = data_gone(app, project, &format!("/api/shell?{query}"))
+        .await?
+        .unwrap_or_else(|| json!([]));
+    for shell in array(&shells)? {
+        let id = item_id(shell)?;
+        upstream(
+            app,
+            project,
+            Method::DELETE,
+            &format!("/api/shell/{id}?{query}"),
+            Bytes::new(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn quiesce(
     app: &App,
     project: &Project,
@@ -1095,20 +1120,7 @@ async fn quiesce(
         Some(session) => location_query(&session_directory(app, project, session).await?),
         None => location_query(&project.directory),
     };
-    let shells = data_gone(app, project, &format!("/api/shell?{query}"))
-        .await?
-        .unwrap_or_else(|| json!([]));
-    for shell in array(&shells)? {
-        let id = item_id(shell)?;
-        upstream(
-            app,
-            project,
-            Method::DELETE,
-            &format!("/api/shell/{id}?{query}"),
-            Bytes::new(),
-        )
-        .await?;
-    }
+    close_shells(app, project, &query).await?;
     let mcp = data_gone(app, project, &format!("/api/mcp?{query}"))
         .await?
         .unwrap_or_else(|| json!([]));

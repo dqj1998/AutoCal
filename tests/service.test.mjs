@@ -170,6 +170,26 @@ test("Calendar claim → shared supervisor → actual controlled check → durab
   } finally { await f.close(); }
 });
 
+test("a shell left running after idle is terminated so the run still completes and reports", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.config.projects.demo.covered_instructions.push("Synthetic verification\nfixture leftover shell");
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents([f.event("leftover", "fixture leftover shell")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "SUCCEEDED", f.log());
+    const evidence = JSON.parse(f.query("SELECT evidence FROM scheduled_runs")[0].evidence);
+    assert.equal(evidence.leftover_shells.length, 1);
+    assert.match(evidence.leftover_shells[0].command, /sleep 3600/);
+    const persisted = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(persisted.shellDeletes, 1, "the abandoned shell must be terminated exactly once");
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase != 'DELIVERED'").length === 0);
+    const telegram = JSON.parse(readFileSync(join(f.directory, "telegram", `${result.run_id}-0.json`)));
+    assert.match(telegram.payload.text, /SUCCEEDED/);
+    assert.equal(f.query("SELECT run_id FROM completed_runs")[0].run_id, result.run_id);
+  } finally { await f.close(); }
+});
+
 test("A9 fences discovery, one automatic role and one exact original-session human role across restart", {timeout:60_000}, async()=>{
   const f=await fixture();
   const hash=(text)=>createHash("sha256").update(text).digest("hex");
