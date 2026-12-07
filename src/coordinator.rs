@@ -27,7 +27,6 @@ const BODY_LIMIT: usize = 1024 * 1024;
 // bounded to a small tail; this larger cap is a safety net for one large tool
 // result, not a reason to fetch the whole session.
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
-const EXECUTOR_VERSION: &str = "2.4.3";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Deserialize)]
@@ -223,7 +222,10 @@ fn launch(project: &Project, gate: &Gate) -> Result<Supervisor> {
     )
 }
 
-fn supervised_pid(app: &App, project: &Project) -> std::result::Result<Option<u32>, Fault> {
+fn supervised_identity(
+    app: &App,
+    project: &Project,
+) -> std::result::Result<Option<(u32, Option<String>)>, Fault> {
     if project.supervisor.is_none() {
         return Ok(None);
     }
@@ -231,7 +233,7 @@ fn supervised_pid(app: &App, project: &Project) -> std::result::Result<Option<u3
         .lock()
         .map_err(|_| storage_fault())?
         .get(&project.directory)
-        .map(|owner| Some(owner.pid()))
+        .map(|owner| Some((owner.pid(), owner.version().map(str::to_owned))))
         .ok_or(Fault(
             StatusCode::SERVICE_UNAVAILABLE,
             "owned executor unavailable",
@@ -240,14 +242,18 @@ fn supervised_pid(app: &App, project: &Project) -> std::result::Result<Option<u3
 
 fn check_info(app: &App, project: &Project, info: &[u8]) -> std::result::Result<(), Fault> {
     let value = json_response(info)?;
-    if value["version"] != EXECUTOR_VERSION
-        || supervised_pid(app, project)?
-            .is_some_and(|pid| value["pid"].as_u64() != Some(u64::from(pid)))
-    {
-        return Err(Fault(
-            StatusCode::BAD_GATEWAY,
-            "executor version or owned PID mismatch",
-        ));
+    // The executor is checked against the version reported by the binary that
+    // was actually launched, not a pinned release. A read-only/external executor
+    // has no owned process to compare against and is left unverified (legacy mode).
+    if let Some((pid, expected_version)) = supervised_identity(app, project)? {
+        if value["pid"].as_u64() != Some(u64::from(pid))
+            || expected_version.is_some_and(|version| value["version"] != version)
+        {
+            return Err(Fault(
+                StatusCode::BAD_GATEWAY,
+                "executor version or owned PID mismatch",
+            ));
+        }
     }
     Ok(())
 }
@@ -547,6 +553,15 @@ async fn handle(
             let (_, info) = upstream(&app, project, Method::GET, "/api/info", Bytes::new()).await?;
             check_info(&app, project, &info)?;
         }
+        let executor_version = if dormant {
+            None
+        } else {
+            app.supervisors
+                .lock()
+                .map_err(|_| storage_fault())?
+                .get(&project.directory)
+                .and_then(|owner| owner.version().map(str::to_owned))
+        };
         let directory = project.directory.clone();
         let state = with_gate(&app, move |gate| {
             gate.inspect(&directory).map_err(|_| storage_fault())
@@ -556,7 +571,7 @@ async fn handle(
             "protocol": if project.supervisor.is_some() { "autocal-m0-supervised-v1" } else { "autocal-m0-read-v1" },
             "ready": true,
             "execution_mode": "trusted-account",
-            "executor_version": if dormant { None } else { Some(EXECUTOR_VERSION) },
+            "executor_version": executor_version,
             "executor_running": !dormant,
             "blocked": state["blocked"],
             "clock_faulted": state["clock_faulted"],
@@ -876,10 +891,18 @@ async fn expire(app: &App) -> std::result::Result<(), Fault> {
         {
             // Revalidate the original session instead of trusting a possibly changed executor.
             let info = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await;
-            let version_ok = info
-                .ok()
-                .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
-                .is_some_and(|value| value["version"] == EXECUTOR_VERSION);
+            let expected_version = app.supervisors.lock().ok().and_then(|owners| {
+                owners
+                    .get(&project.directory)
+                    .and_then(|owner| owner.version().map(str::to_owned))
+            });
+            let version_ok = match expected_version {
+                Some(expected) => info
+                    .ok()
+                    .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+                    .is_some_and(|value| value["version"] == expected),
+                None => true,
+            };
             let response = upstream(
                 app,
                 project,
@@ -1478,7 +1501,7 @@ mod tests {
         let executor = Router::new()
             .route(
                 "/api/info",
-                axum::routing::get(|| async { Json(json!({ "version": EXECUTOR_VERSION })) }),
+                axum::routing::get(|| async { Json(json!({ "version": "2.4.3" })) }),
             )
             .route(
                 "/api/session/ses_deadline",
@@ -1547,7 +1570,7 @@ mod tests {
         let executor = Router::new()
             .route(
                 "/api/info",
-                axum::routing::get(|| async { Json(json!({ "version": EXECUTOR_VERSION })) }),
+                axum::routing::get(|| async { Json(json!({ "version": "2.4.3" })) }),
             )
             .route(
                 "/api/session",

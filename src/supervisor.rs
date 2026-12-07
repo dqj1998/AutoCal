@@ -138,7 +138,40 @@ pub(crate) struct Supervisor {
     known: BTreeMap<u32, Identity>,
     fault: bool,
     stopped: bool,
+    version: Option<String>,
     _runtime_lock: File,
+}
+
+/// Reads the executor's own version from `<executable> --version`.
+/// The coordinator only requires the running executor to report the version of
+/// the binary it launched, so a newer compatible executor no longer has to be
+/// pinned to one hardcoded release.
+pub(crate) fn parse_version(text: &str) -> Option<String> {
+    let token = text.split_whitespace().last()?;
+    let version = token.trim_start_matches('v');
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '+')
+        || !version.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(version.to_owned())
+}
+
+fn probe_version(executable: &Path) -> Option<String> {
+    let output = Command::new(executable)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_version(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Issued only after owned process exit, or independent absence verification
@@ -193,6 +226,7 @@ impl Supervisor {
         let runtime_lock = exclusive_lock(&config.runtime_directory)?;
         let runtime = config.runtime_directory.canonicalize()?;
         let executable = config.executable.canonicalize()?;
+        let version = probe_version(&executable);
         if !gate.managed_runtime(repository, &runtime, &executable)? {
             for name in ["home", "data", "cache", "state", "tmp"] {
                 let path = runtime.join(name);
@@ -249,13 +283,14 @@ impl Supervisor {
                 &port.to_string(),
             ])
             .current_dir(repository);
-        Self::spawn(command, repository, runtime_lock, gate)
+        Self::spawn(command, repository, runtime_lock, version, gate)
     }
 
     fn spawn(
         mut command: Command,
         repository: &Path,
         runtime_lock: File,
+        version: Option<String>,
         gate: &Gate,
     ) -> Result<Self> {
         // Intent precedes spawn: even the spawn/PID-persist crash window blocks restart.
@@ -273,6 +308,7 @@ impl Supervisor {
             known: BTreeMap::new(),
             fault: false,
             stopped: false,
+            version,
             _runtime_lock: runtime_lock,
         };
         let live = snapshot()?;
@@ -292,6 +328,9 @@ impl Supervisor {
     }
     pub(crate) fn generation(&self) -> &str {
         &self.generation
+    }
+    pub(crate) fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub(crate) fn observe(&mut self, gate: &Gate) -> Result<()> {
@@ -556,7 +595,7 @@ mod tests {
         let lock = exclusive_lock(&root.path().join("runtime")).unwrap();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).current_dir(&repository);
-        let owner = Supervisor::spawn(command, &repository, lock, &gate).unwrap();
+        let owner = Supervisor::spawn(command, &repository, lock, Some("test".into()), &gate).unwrap();
         assert!(matches!(
             gate.acquire_run(&repository, "demo", "same-session", 1_000)
                 .unwrap(),
