@@ -474,7 +474,8 @@ production approval**, copy the plist to the logged-in user's
 Use `launchctl bootout gui/$(id -u) PLIST` to disable it; no root or sudo.
 Never load two notification/Bot polling services for the same token.
 LaunchAgent operation requires a logged-in user; sleep/log-out has no punctuality
-guarantee. Startup verifies the owned OpenCode PID and locked version **2.4.3**.
+guarantee. Startup verifies the owned OpenCode PID and the version reported by
+the launched executable (any version it reports; no pinned release).
 Restore JavaScript dependencies with `npm ci`; retain the locked MCP/browser
 versions in `package-lock.json`. The separate Bot requires Node 22.14 or its
 declared compatible newer versions.
@@ -658,7 +659,8 @@ The supervisor:
 
 * Exclusively locks its state/runtime, journals a random generation **before**
   spawn, captures the child handle and creates a private owned process group.
-  `/api/info` must match both version 2.4.3 and that child PID.
+  `/api/info` must match the launched executable's reported version and that
+  child PID.
 * Binds its generation to the admitted run and secret lease token. A completion
   candidate requires this submission's inbox/message identity and subsequent
   terminal timeline evidence; idle alone is insufficient.
@@ -923,8 +925,9 @@ AUTOCAL_M0_BOT_CONTROLLER="$PWD/../opencode-telegram-bot-m0/dist/autocal/control
 
 Requirements: macOS, Rust/Cargo and Git (`sandbox-exec` only for historical
 isolation probes). The API probe additionally
-requires Node.js 22+ and the explicitly supplied OpenCode **2.4.3** executable.
-It rejects other versions rather than assuming API compatibility.
+requires Node.js 22+ and the configured OpenCode executable. It accepts any
+version the executable reports (`/api/info` is compared against `--version` of
+the binary that was launched).
 
 ```sh
 cargo test --locked
@@ -1012,8 +1015,8 @@ worktree/gitdir pointer files are rejected.
 
 The current API whitelist is deliberately small:
 
-- `GET /api/session/{id}`: verify executor **2.4.3** and exact session/project
-  directory before returning the original session.
+- `GET /api/session/{id}`: verify the launched executor's reported version and
+  exact session/project directory before returning the original session.
 - `POST /api/session/{id}/prompt`: accept only nonempty `text` and optional
   `delivery: "queue"`; acquire the canonical repository lease **before** sending.
   Concurrent automatic HTTP and manual SDK requests share this gate, including

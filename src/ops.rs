@@ -272,22 +272,22 @@ fn doctor(config: &Config) -> Result<()> {
     let mut projects = Vec::new();
     for (alias, project) in &config.projects {
         let version = if let Some(executor) = &project.executor {
-            let output = std::process::Command::new(&executor.supervisor.executable)
+            std::process::Command::new(&executor.supervisor.executable)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .arg("--version")
+                .stdin(std::process::Stdio::null())
                 .output()
-                .map_err(|_| "executor_version_probe_failed")?;
-            output.status.success()
-                && matches!(
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    "2.4.3" | "opencode v2.4.3"
-                )
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| {
+                    crate::supervisor::parse_version(&String::from_utf8_lossy(&output.stdout))
+                })
         } else {
-            false
+            None
         };
         projects.push(json!({"project":alias,"git_clean":crate::git::clean(&project.directory)?,
-            "executor_version_2_4_3":version,"coordinator":ledger.gate.inspect(&project.directory).map_err(|_|"gate_inspection_failed")?}));
+            "executor_version":version,"executor_version_ok":version.is_some(),"coordinator":ledger.gate.inspect(&project.directory).map_err(|_|"gate_inspection_failed")?}));
     }
     let free_bytes = free_space(&config.state_directory)?;
     println!(
