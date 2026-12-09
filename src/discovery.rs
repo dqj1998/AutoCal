@@ -298,17 +298,55 @@ impl Ledger {
             }
         };
         let event_json = serde_json::to_string(event).map_err(storage)?;
-        self.gate
+        let prior: Option<(String, String)> = self
+            .gate
             .connection()
-            .execute(
-                "INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason)
-             VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(calendar_id,event_id) DO UPDATE SET
-               event_json=excluded.event_json, phase=excluded.phase, reason=excluded.reason
-             WHERE event_instances.phase = 'CANDIDATE'",
-                params![config.calendar_id, event.id, event_json, phase, reason],
+            .query_row(
+                "SELECT phase,event_json FROM event_instances
+             WHERE calendar_id=?1 AND event_id=?2",
+                params![config.calendar_id, event.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
+            .optional()
             .map_err(storage)?;
+        let revived = prior.as_ref().is_some_and(|(prior_phase, prior_json)| {
+            prior_phase == "MISSED"
+                && match (
+                    serde_json::from_str::<Event>(prior_json)
+                        .ok()
+                        .and_then(|prior| prior.start.milliseconds().ok()),
+                    event.start.milliseconds().ok(),
+                ) {
+                    (Some(previous), Some(current)) => previous != current,
+                    _ => false,
+                }
+        });
+        if revived {
+            // A missed event that the user moved to a new start is a fresh
+            // intent. Drop the failed run identity so the new claim cannot
+            // collide with the already-finalized missed run.
+            self.gate
+                .connection()
+                .execute(
+                    "UPDATE event_instances
+                 SET event_json=?3,phase=?4,reason=?5,run_id=NULL,snapshot=NULL,claim_etag=NULL
+                 WHERE calendar_id=?1 AND event_id=?2",
+                    params![config.calendar_id, event.id, event_json, phase, reason],
+                )
+                .map_err(storage)?;
+        } else {
+            self.gate
+                .connection()
+                .execute(
+                    "INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(calendar_id,event_id) DO UPDATE SET
+                   event_json=excluded.event_json, phase=excluded.phase, reason=excluded.reason
+                 WHERE event_instances.phase = 'CANDIDATE'",
+                    params![config.calendar_id, event.id, event_json, phase, reason],
+                )
+                .map_err(storage)?;
+        }
         Ok(())
     }
 
