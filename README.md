@@ -790,7 +790,8 @@ exclusive process lock:
   times and all-day events are rejected. Cancellation, invalid source/alias,
   overdue events and foreign claims have persisted reasons. `(calendar_id,id)`
   identifies each recurring instance; re-scans cannot reset terminal/unknown
-  state.
+  state, except that a `MISSED` event moved to a new start time is re-armed as a
+  fresh candidate while the old failed run stays in the ledger.
 * Before claims, the client reads the complete calendar ACL: every writer/owner
   must be an explicitly configured individual user. Broad/default/domain/group
   writers fail closed. Event policy additionally requires a self-organized

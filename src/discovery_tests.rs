@@ -569,6 +569,59 @@ async fn reread_blocks_reschedule_cancellation_queue_expiry_and_foreign_claim() 
 }
 
 #[tokio::test]
+async fn missed_event_is_revived_only_when_its_start_changes() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![event("retry", NOW)]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute(
+            "UPDATE event_instances SET phase='MISSED',reason='late_over_30_minutes',
+           run_id='previous-run' WHERE event_id='retry'",
+            [],
+        )
+        .unwrap();
+
+    // Editing only the instruction must not resurrect a missed run.
+    fake.events.borrow_mut()[0].description = "Edited instruction".into();
+    *fake.listed.borrow_mut() = fake.events.borrow().clone();
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    assert_eq!(phase(&ledger, &config, "retry"), "MISSED");
+    let prior_run: String = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id FROM event_instances WHERE event_id='retry'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(prior_run, "previous-run");
+
+    // Moving the same event to a new start re-arms it under a fresh run.
+    fake.events.borrow_mut()[0].start = event("unused", NOW - 60_000).start;
+    *fake.listed.borrow_mut() = fake.events.borrow().clone();
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    assert_eq!(phase(&ledger, &config, "retry"), "CANDIDATE");
+    let cleared: Option<String> = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id FROM event_instances WHERE event_id='retry'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cleared, None);
+
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "retry"), "CLAIMED");
+}
+
+#[tokio::test]
 async fn source_acl_and_invalid_inputs_fail_closed_with_visible_records() {
     let (_root, config, ledger) = fixture();
     let mut events = vec![
