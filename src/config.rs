@@ -136,12 +136,15 @@ pub(crate) struct Preflight {
 }
 
 /// Publishing result contract. The executor writes `result_file` under its
-/// workspace; AutoCal fetches every published URL independently and never
-/// trusts the executor's own claim of success.
+/// workspace; AutoCal re-opens every published URL in the same logged-in
+/// browser and never trusts the executor's own claim of success.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publish {
     pub result_file: PathBuf,
+    /// Document response status observed in the browser network log. The
+    /// rendered page is the primary evidence; when the buffer no longer holds
+    /// the document response, URL identity and `page_contains` still decide.
     #[serde(default = "publish_status")]
     pub expected_status: u16,
     #[serde(default)]

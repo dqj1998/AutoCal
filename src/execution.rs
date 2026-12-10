@@ -504,7 +504,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     text.push_str(&crate::attachments::prompt_fragment(&delivered));
     if let Some(publish) = &settings.publish {
         text.push_str(&format!(
-            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"published\":[{{\"platform\":\"...\",\"url\":\"https://...\"}}],\"drafts\":[]}}. AutoCal fetches each URL independently; do not claim success as evidence.",
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"published\":[{{\"platform\":\"...\",\"url\":\"https://...\"}}],\"drafts\":[]}}. AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
             workspace.join(&publish.result_file).display()
         ));
     }
@@ -567,14 +567,69 @@ async fn uncertain(
     finish(app, run, result).await
 }
 
-fn close_browser_scope(repository: &std::path::Path) {
-    let Some(bsk) = std::env::var_os("BSK_BIN")
+fn bsk_binary() -> Option<std::path::PathBuf> {
+    std::env::var_os("BSK_BIN")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             let candidate = std::path::PathBuf::from("/Users/dqj/.local/bin/bsk");
             candidate.is_file().then_some(candidate)
         })
-    else {
+}
+
+/// Run one BrowserSkill command in the run's own scope. The publishing turn
+/// uses the same scope and therefore the same logged-in Chrome profile.
+fn bsk_command(
+    bsk: &std::path::Path,
+    scope: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::result::Result<(i32, String, String), &'static str> {
+    let mut command = std::process::Command::new(bsk);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        )
+        .arg("--scope")
+        .arg(scope)
+        .args(args)
+        .env("BSK_SCOPE", scope)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for key in ["HOME", "BSK_HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|_| "publish_browser_unavailable")?;
+    let pid = child.id();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = finished.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        if !watchdog.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "publish_browser_wait_failed")?;
+    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok((
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn close_browser_scope(repository: &std::path::Path) {
+    let Some(bsk) = bsk_binary() else {
         return;
     };
     let mut command = std::process::Command::new(bsk);
@@ -631,9 +686,115 @@ async fn stop_with_result(
     finish(app, run, evidence["pending_result"].clone()).await
 }
 
+/// The rendered page observed by re-opening the published URL in the same
+/// logged-in browser that performed the publish.
+struct BrowserPage {
+    final_url: String,
+    title: String,
+    text: String,
+    truncated: bool,
+    status: Option<u16>,
+    elapsed_ms: u64,
+}
+
+/// Compare document URLs without query strings, fragments or a trailing slash.
+fn document_key(url: &str) -> &str {
+    let url = url.split('#').next().unwrap_or(url);
+    let url = url.split('?').next().unwrap_or(url);
+    url.trim_end_matches('/')
+}
+
+/// Read the document response status from BrowserSkill's network buffer when
+/// it is still present. The rendered page is the primary evidence; the status
+/// is an additional check and must not turn a missing buffer entry into a
+/// failure.
+fn document_status(value: &Value, final_url: &str) -> Option<u16> {
+    let wanted = document_key(final_url);
+    value["entries"].as_array()?.iter().find_map(|entry| {
+        if entry["resource_type"] != "Document" {
+            return None;
+        }
+        let url = entry["url"].as_str()?;
+        if document_key(url) != wanted {
+            return None;
+        }
+        entry["status"].as_u64().and_then(|status| u16::try_from(status).ok())
+    })
+}
+
+fn browser_page(
+    bsk: &std::path::Path,
+    scope: &str,
+    url: &str,
+) -> std::result::Result<BrowserPage, (&'static str, String)> {
+    // The publishing turn may leave a bound session behind. bsk requires a
+    // fresh strict observation before reusing a tab, so close the run's scope
+    // and start the confirmation as a new first action in the same browser.
+    let _ = bsk_command(bsk, scope, &["close", "--json"], std::time::Duration::from_secs(15));
+    let started = std::time::Instant::now();
+    let (exit, stdout, stderr) = bsk_command(
+        bsk,
+        scope,
+        &[
+            "open",
+            url,
+            "--json",
+            "--max-tokens",
+            "20000",
+            "--timeout-ms",
+            "20000",
+        ],
+        std::time::Duration::from_secs(60),
+    )
+    .map_err(|reason| (reason, String::new()))?;
+    if exit != 0 {
+        return Err((
+            "publish_browser_open_failed",
+            stderr.chars().take(512).collect(),
+        ));
+    }
+    let value: Value = serde_json::from_str(&stdout)
+        .map_err(|_| ("publish_browser_output_invalid", String::new()))?;
+    let final_url = value["url"].as_str().unwrap_or("").to_owned();
+    if final_url.is_empty() {
+        return Err(("publish_browser_url_missing", String::new()));
+    }
+    let text = value["vom"]
+        .as_str()
+        .or_else(|| value["observation"]["text"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let status = bsk_command(
+        bsk,
+        scope,
+        &[
+            "network",
+            "--json",
+            "--limit",
+            "200",
+            "--max-text-chars",
+            "4096",
+        ],
+        std::time::Duration::from_secs(15),
+    )
+    .ok()
+    .filter(|(exit, _, _)| *exit == 0)
+    .and_then(|(_, stdout, _)| serde_json::from_str::<Value>(&stdout).ok())
+    .and_then(|value| document_status(&value, &final_url));
+    Ok(BrowserPage {
+        final_url,
+        title: value["title"].as_str().unwrap_or("").to_owned(),
+        text,
+        truncated: value["truncated"] == true,
+        status,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 pub(crate) async fn review_publish(
     workspace: &std::path::Path,
     publish: &crate::config::Publish,
+    scope: &str,
 ) -> (Value, Option<&'static str>) {
     let path = workspace.join(&publish.result_file);
     let mut entries = Vec::new();
@@ -652,11 +813,7 @@ pub(crate) async fn review_publish(
         },
         Err(_) => read_error = Some("publish_result_missing"),
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0 Safari/537.36")
-        .build();
-    let Ok(client) = client else {
+    let Some(bsk) = bsk_binary() else {
         return (
             json!({"result_file": publish.result_file, "error": "publish_verifier_unavailable"}),
             Some("publish_verifier_unavailable"),
@@ -678,27 +835,62 @@ pub(crate) async fn review_publish(
             checks.push(check);
             continue;
         }
-        match client.get(url).send().await {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let bytes = response.bytes().await.unwrap_or_default();
-                let body = String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]);
-                let content_ok = publish
-                    .page_contains
-                    .iter()
-                    .all(|text| body.contains(text));
-                check["status"] = json!(status);
+        let bsk = bsk.clone();
+        let scope = scope.to_owned();
+        let url = url.to_owned();
+        let page_contains = publish.page_contains.clone();
+        let expected_status = publish.expected_status;
+        let checked = tokio::task::spawn_blocking(move || {
+            let page = browser_page(&bsk, &scope, &url)?;
+            let url_ok = document_key(&page.final_url) == document_key(&url);
+            let content_ok = page_contains.iter().all(|text| page.text.contains(text));
+            let status_ok = page.status.is_none_or(|status| status == expected_status);
+            Ok::<_, (&'static str, String)>((page, url_ok, content_ok, status_ok))
+        })
+        .await;
+        match checked {
+            Ok(Ok((page, url_ok, content_ok, status_ok))) => {
+                let passed = url_ok && content_ok && status_ok;
+                check["final_url"] = json!(page.final_url);
+                check["title"] = json!(page.title);
+                check["status"] = json!(page.status);
                 check["content_ok"] = json!(content_ok);
-                check["passed"] = json!(status == publish.expected_status && content_ok);
-                if check["passed"] != true {
-                    check["reason"] = json!("status_or_content_mismatch");
+                check["truncated"] = json!(page.truncated);
+                check["elapsed_ms"] = json!(page.elapsed_ms);
+                check["passed"] = json!(passed);
+                if !passed {
+                    check["reason"] = json!(if !url_ok {
+                        "redirected"
+                    } else if !content_ok {
+                        "content_mismatch"
+                    } else {
+                        "status_mismatch"
+                    });
+                }
+            }
+            Ok(Err((reason, detail))) => {
+                check["reason"] = json!(reason);
+                if !detail.is_empty() {
+                    check["detail"] = json!(detail);
                 }
             }
             Err(_) => {
-                check["reason"] = json!("request_failed");
+                check["reason"] = json!("publish_browser_join_failed");
             }
         }
         checks.push(check);
+    }
+    if let Some(bsk) = bsk_binary() {
+        let scope = scope.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            bsk_command(
+                &bsk,
+                &scope,
+                &["close", "--json"],
+                std::time::Duration::from_secs(15),
+            )
+        })
+        .await;
     }
     let drafts_left = !drafts.is_empty();
     let evidence = json!({
@@ -729,7 +921,8 @@ async fn verify_publish(
     publish: &crate::config::Publish,
     evidence: &mut Value,
 ) -> std::result::Result<(), Fault> {
-    let (publish_evidence, reason) = review_publish(workspace, publish).await;
+    let (publish_evidence, reason) =
+        review_publish(workspace, publish, &supervisor::browser_scope(&project.directory)).await;
     evidence["publish"] = publish_evidence;
     let (status, reason) = match reason {
         None => ("SUCCEEDED", "published_urls_verified"),
@@ -1190,6 +1383,28 @@ mod tests {
         };
         let result = run_preflight(&[wrong_output]).unwrap();
         assert_eq!(result[0]["passed"], false);
+    }
+
+    #[test]
+    fn document_key_ignores_query_fragment_and_trailing_slash() {
+        assert_eq!(
+            document_key("https://x.test/posts/1/?ref=feed#top"),
+            "https://x.test/posts/1"
+        );
+        assert_eq!(
+            document_key("https://x.test/posts/1"),
+            "https://x.test/posts/1"
+        );
+    }
+
+    #[test]
+    fn document_status_matches_the_navigation_response() {
+        let entries = json!({"entries":[
+            {"kind":"response","resource_type":"Script","url":"https://x.test/posts/1","status":200},
+            {"kind":"response","resource_type":"Document","url":"https://x.test/posts/1?ref=feed","status":200}
+        ]});
+        assert_eq!(document_status(&entries, "https://x.test/posts/1/"), Some(200));
+        assert_eq!(document_status(&entries, "https://x.test/posts/2"), None);
     }
 
     #[test]
