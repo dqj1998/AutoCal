@@ -125,11 +125,14 @@ its workspace:
 {"published":[{"platform":"medium","url":"https://..."}],"drafts":[]}
 ```
 
-AutoCal fetches every URL independently, checks the status and optional
-`page_contains` strings, and requires `drafts` to be empty. A missing result,
-an unreachable URL, or leftover drafts is `UNVERIFIED`; only independently
-verified URLs with no reported drafts become `SUCCEEDED`. This profile does not
-replace per-site review of irreversible public actions.
+AutoCal re-opens every URL in the same logged-in browser (the publishing run's
+BrowserSkill scope), requires the final URL to still be the published post,
+checks the optional `page_contains` strings, and requires `drafts` to be empty.
+The document response status is also checked when the browser's network buffer
+still holds it. A missing result, a login redirect, an unreachable page, or
+leftover drafts is `UNVERIFIED`; only browser-confirmed URLs with no reported
+drafts become `SUCCEEDED`. This profile does not replace per-site review of
+irreversible public actions.
 
 The deployment uses the approved OpenRouter model. Each generic project currently
 has only a `git diff --check HEAD` check and **empty task coverage**: successful
@@ -438,8 +441,9 @@ autocal runs rerun OLD_RUN --event NEW_EVENT --operator OPERATOR \
 
 Resolution requires an independently persisted supervisor stop receipt and
 retains the original result. `runs accept` requires the same stop receipt,
-re-fetches every URL in `publish-result.json`, requires an empty `drafts` list,
-then rewrites the result as `SUCCEEDED / operator_verified_publication` and
+re-opens every URL in `publish-result.json` in the same logged-in browser,
+requires an empty `drafts` list, then rewrites the result as `SUCCEEDED /
+operator_verified_publication` and
 queues one correction message on Telegram. It refuses missing, unreachable or
 content-mismatched URLs, and it never executes or resumes a session.
 Rerun records an audited idempotent relationship, never clears the old event or

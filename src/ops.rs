@@ -167,8 +167,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let publish=settings.publish.as_ref().ok_or("project_has_no_publish_contract")?;
             let workspace=run_evidence["workspace"].as_str().ok_or("run_workspace_missing")?;
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"verification_runtime_failed")?;
+            let scope=crate::supervisor::browser_scope(&settings.directory);
             let (publish_evidence,verify_reason)=runtime.block_on(async{
-                crate::coordinator::execution::review_publish(Path::new(workspace),publish).await
+                crate::coordinator::execution::review_publish(Path::new(workspace),publish,&scope).await
             });
             if let Some(reason)=verify_reason {return Err(format!("publish_verification_failed:{reason}"));}
             let mut accepted=result.clone();
