@@ -49,7 +49,25 @@ pub(crate) fn parts(images: &[Image]) -> Vec<Value> {
     parts
 }
 
+pub(crate) fn task_name(event_json: &str) -> String {
+    serde_json::from_str::<Value>(event_json)
+        .ok()
+        .and_then(|event| event["summary"].as_str().map(str::to_owned))
+        .map(|task| {
+            task.lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|task| !task.is_empty())
+        .unwrap_or_else(|| "unavailable".into())
+}
+
 pub(crate) fn summary(result: &Value) -> String {
+    let task = result["task"].as_str().unwrap_or("unavailable");
     let run = result["run_id"].as_str().unwrap_or("unavailable");
     let project = result["project"].as_str().unwrap_or("unavailable");
     let session = result["session_id"].as_str();
@@ -104,7 +122,7 @@ pub(crate) fn summary(result: &Value) -> String {
         })
         .unwrap_or_default();
     format!(
-        "AutoCal {}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.{published}{unpublished}{preflight_line}\n{handoff}",
+        "AutoCal {}\nTask: {task}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.{published}{unpublished}{preflight_line}\n{handoff}",
         result["status"].as_str().unwrap_or("NEEDS_REVIEW"),
         result["reason"].as_str().unwrap_or("unknown"),
         result["checks"].as_array().map_or(0, Vec::len),
@@ -125,11 +143,11 @@ pub(crate) fn finish(
         .connection()
         .unchecked_transaction()
         .map_err(|_| "result_transaction_failed")?;
-    let (event, snapshot): (String, Option<String>) = transaction
+    let (event, snapshot, event_json): (String, Option<String>, String) = transaction
         .query_row(
-            "SELECT event_id,snapshot FROM event_instances WHERE run_id=?1",
+            "SELECT event_id,snapshot,event_json FROM event_instances WHERE run_id=?1",
             [run],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|_| "result_event_missing")?;
     let rerun: Option<String> = transaction
@@ -142,6 +160,7 @@ pub(crate) fn finish(
         .map_err(|_| "rerun_link_query_failed")?;
     let mut result = result.clone();
     result["rerun_of"] = json!(rerun);
+    result["task"] = json!(task_name(&event_json));
     let result = &result;
     let existing: Option<String> = transaction
         .query_row(
@@ -671,7 +690,7 @@ mod tests {
         let ledger = crate::discovery::Ledger::open(&config).unwrap();
         initialize(&ledger.gate).unwrap();
         let gate = &ledger.gate;
-        gate.connection().execute("INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason,run_id,snapshot) VALUES(?1,'event','{}','STOPPING','verified','run','{}')",[&config.calendar_id]).unwrap();
+        gate.connection().execute("INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason,run_id,snapshot) VALUES(?1,'event','{\"summary\":\"Fixture task\"}','STOPPING','verified','run','{}')",[&config.calendar_id]).unwrap();
         gate.connection()
             .execute(
                 "INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES('run',0,0)",
@@ -694,6 +713,22 @@ mod tests {
             0,
         )
         .unwrap();
+        let text: String = gate
+            .connection()
+            .query_row(
+                "SELECT payload FROM delivery_outbox WHERE channel='telegram' AND part=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            payload["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("AutoCal UNVERIFIED\nTask: Fixture task\nRun: run\n"),
+            "report must name the Calendar task: {text}"
+        );
         let deliveries = root.path().join("telegram");
         crate::supervisor::private_directory(&deliveries).unwrap();
         drain(gate, &config, &calendar, 0, Some(&deliveries))

@@ -181,6 +181,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             accepted["reviewed_at_ms"]=json!(time()?);
             let now=time()?;
             let tx=ledger.gate.connection().unchecked_transaction().map_err(|_|"accept_transaction_failed")?;
+            let (event_id,event_json):(String,String)=tx.query_row(
+                "SELECT event_id,event_json FROM event_instances WHERE run_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))
+                .map_err(|_|"accept_event_query_failed")?;
+            accepted["task"]=json!(crate::outbox::task_name(&event_json));
             tx.execute("UPDATE scheduled_runs SET result=?2,updated_ms=?3 WHERE run_id=?1",
                 params![id,accepted.to_string(),now]).map_err(|_|"accept_result_failed")?;
             tx.execute("UPDATE event_instances SET phase='SUCCEEDED',reason='operator_verified_publication' WHERE run_id=?1",
@@ -190,9 +194,6 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let next_part:i64=tx.query_row(
                 "SELECT coalesce(max(part),-1)+1 FROM delivery_outbox WHERE run_id=?1 AND channel='telegram'",
                 [id],|r|r.get(0)).map_err(|_|"accept_delivery_query_failed")?;
-            let event_id:String=tx.query_row(
-                "SELECT event_id FROM event_instances WHERE run_id=?1",[id],|r|r.get(0))
-                .map_err(|_|"accept_event_query_failed")?;
             let calendar_part:i64=tx.query_row(
                 "SELECT coalesce(max(part),-1)+1 FROM delivery_outbox WHERE run_id=?1 AND channel='calendar'",
                 [id],|r|r.get(0)).map_err(|_|"accept_calendar_query_failed")?;
