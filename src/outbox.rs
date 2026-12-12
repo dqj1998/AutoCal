@@ -33,6 +33,22 @@ pub(crate) fn recover(gate: &Gate) -> Result<()> {
     Ok(())
 }
 
+// Operational alarms ride the same retrying outbox as run summaries. A latched clock
+// fault stops calendar claims silently, so the alert has to survive delivery failures.
+// The synthetic run id is not a 32-digit run identity and never matches run cleanup.
+pub(crate) fn alert(gate: &Gate, text: &str) -> Result<()> {
+    gate.connection()
+        .execute(
+            "INSERT INTO delivery_outbox(run_id,channel,part,phase,attempts,next_ms,payload)
+             VALUES('clock_fault','telegram',0,'PENDING',0,0,?1)
+             ON CONFLICT(run_id,channel,part) DO UPDATE SET
+               phase='PENDING',attempts=0,next_ms=0,receipt=NULL,payload=excluded.payload",
+            [json!({"method":"sendMessage","text":text}).to_string()],
+        )
+        .map_err(|_| "operational_alert_failed")?;
+    Ok(())
+}
+
 pub(crate) fn parts(images: &[Image]) -> Vec<Value> {
     let mut parts = Vec::new();
     let mut photos = Vec::new();
@@ -658,6 +674,39 @@ mod tests {
             current.extended_properties.private = properties;
             Err(PatchError::Unknown)
         }
+    }
+
+    #[test]
+    fn operational_alert_reuses_one_queued_message() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = crate::gate::Gate::open(&root.path().join("state")).unwrap();
+        initialize(&gate).unwrap();
+        alert(&gate, "clock fault latched").unwrap();
+        let rows = |gate: &crate::gate::Gate| -> Vec<(String, String)> {
+            gate.connection()
+                .prepare("SELECT phase,payload FROM delivery_outbox ORDER BY channel,part")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let queued = rows(&gate);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, "PENDING");
+        assert!(queued[0].1.contains("clock fault latched"));
+        gate.connection()
+            .execute("UPDATE delivery_outbox SET phase='DELIVERED'", [])
+            .unwrap();
+        alert(&gate, "clock fault latched again").unwrap();
+        let requeued = rows(&gate);
+        assert_eq!(
+            requeued.len(),
+            1,
+            "alerts must not stack on every service start"
+        );
+        assert_eq!(requeued[0].0, "PENDING");
+        assert!(requeued[0].1.contains("again"));
     }
 
     #[tokio::test]

@@ -10,6 +10,17 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// Wall-clock versus sleep-inclusive clock may drift by a few ppm over long uptimes
+// (measured 4.8 ppm on Apple silicon), so the tolerance grows with the elapsed span.
+// A steady oscillator rate below the allowance can never trip it, while a wall-clock
+// step is still caught once it exceeds the allowance accrued over that span.
+const CLOCK_DRIFT_FLOOR_MS: i128 = 2_000;
+const CLOCK_DRIFT_RATE_PPM: i128 = 20;
+
+fn clock_drift_allowance(elapsed_ms: i128) -> i128 {
+    CLOCK_DRIFT_FLOOR_MS + elapsed_ms.abs() * CLOCK_DRIFT_RATE_PPM / 1_000_000
+}
+
 pub(crate) struct Gate(Connection);
 
 pub(crate) struct Lease {
@@ -617,7 +628,7 @@ impl Gate {
             Some((boot, wall, continuous)) if *boot == sample.boot_id => {
                 let elapsed = i128::from(sample.continuous_ms) - i128::from(*continuous);
                 let utc = i128::from(sample.wall_ms) - i128::from(*wall);
-                elapsed < 0 || (elapsed - utc).abs() > 2_000
+                elapsed < 0 || (elapsed - utc).abs() > clock_drift_allowance(elapsed)
             }
             _ => active,
         };
@@ -868,6 +879,42 @@ mod tests {
         assert_eq!(gate.claim_expired(sample.wall_ms).unwrap().len(), 1);
         assert!(gate.claim_expired(sample.wall_ms).unwrap().is_empty());
         assert_eq!(gate.inspect(&repository).unwrap()["blocked"], true);
+    }
+
+    #[test]
+    fn oscillator_drift_over_long_uptime_does_not_latch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = temporary.path().join("repository");
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        let gate = Gate::open(&temporary.path().join("state")).unwrap();
+        let mut sample = crate::clock::Sample {
+            wall_ms: 1_796_615_036_130,
+            continuous_ms: 957_393_297,
+            boot_id: "boot-a".into(),
+        };
+        assert!(gate.observe_time(&sample).unwrap());
+        // 5.04 days of uptime at 4.8 ppm: the sleep-inclusive clock runs 2103 ms behind UTC.
+        sample.continuous_ms += 435_794_509;
+        sample.wall_ms += 435_796_612;
+        assert!(gate.observe_time(&sample).unwrap());
+        assert_eq!(gate.inspect(&repository).unwrap()["clock_faulted"], false);
+    }
+
+    #[test]
+    fn wall_step_over_long_uptime_still_latches() {
+        let gate = Gate::open(&tempfile::tempdir().unwrap().path().join("state")).unwrap();
+        let mut sample = crate::clock::Sample {
+            wall_ms: 1_796_615_036_130,
+            continuous_ms: 957_393_297,
+            boot_id: "boot-a".into(),
+        };
+        assert!(gate.observe_time(&sample).unwrap());
+        sample.continuous_ms += 435_794_509;
+        sample.wall_ms += 435_794_509;
+        assert!(gate.observe_time(&sample).unwrap());
+        // A ten-minute manual/NTP step must never be excused by accumulated drift allowance.
+        sample.wall_ms += 600_000;
+        assert!(!gate.observe_time(&sample).unwrap());
     }
 
     #[test]
