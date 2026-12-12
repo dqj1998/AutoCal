@@ -166,6 +166,7 @@ pub(crate) fn worker(
             Ok(sample.wall_ms)
         };
         let mut next_scan = 0;
+        let mut clock_fault_alerted = false;
         while !stopping.load(Ordering::Relaxed) {
             let tick = async {
                 let wall = std::time::SystemTime::now()
@@ -176,7 +177,26 @@ pub(crate) fn worker(
                 let source = Source::connect(&config, fixture.as_deref())
                     .await
                     .unwrap_or(Source::Unavailable);
-                if now >= next_scan && !matches!(source, Source::Unavailable) && clock_now().is_ok()
+                let clock = clock_now();
+                // A latched clock fault blocks the scan below, so surface it once per service
+                // start instead of skipping every scan interval silently.
+                if let Err(reason) = &clock {
+                    if !clock_fault_alerted {
+                        clock_fault_alerted = true;
+                        crate::ops::log_detail(&config, "calendar_claims_paused_clock", reason);
+                        let alert = format!(
+                            "AutoCal: calendar discovery and claims are paused ({reason}).\nEvery calendar task will be skipped until a clock fault is resolved. Stop the service, then run:\nautocal clock resolve --operator <name> --reason <reason> --evidence <evidence> --confirm-idle all-owned-executors-stopped --confirm-reanchor clock --config <config>"
+                        );
+                        if crate::outbox::alert(&ledger.gate, &alert).is_err() {
+                            crate::ops::log(&config, "operational_alert_not_queued");
+                        }
+                    }
+                } else {
+                    clock_fault_alerted = false;
+                }
+                if now >= next_scan
+                    && !matches!(source, Source::Unavailable)
+                    && clock.is_ok()
                 {
                     let scan = async {
                         discover(&source, &config, &ledger, now).await?;
