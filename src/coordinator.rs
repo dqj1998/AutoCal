@@ -1244,7 +1244,13 @@ async fn rotate(
         let owner = slot.get_mut(&project.directory).ok_or_else(storage_fault)?;
         gate.generation_quiescent(owner.generation())
             .map_err(|_| storage_fault())?;
-        let proof = owner.stop(&gate).map_err(|_| {
+        let proof = owner.stop(&gate).map_err(|error| {
+            // Keep the exact reason: the operator-visible fault string is stable,
+            // so without this line a quarantined lease has no diagnosable cause.
+            eprintln!(
+                "AutoCal supervisor stop unverified for {}: {error}",
+                project.directory.display()
+            );
             Fault(
                 StatusCode::CONFLICT,
                 "owned stop unverified; lease retained",
@@ -1475,8 +1481,12 @@ fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
             let mut seen=std::collections::BTreeSet::new();
             for project in app.projects.values().filter(|project| project.supervisor.is_some()) {
                 if !seen.insert(project.directory.clone()) {continue;}
-                if rotate(&app, project, None, false).await.is_err() {
-                    eprintln!("M0 shutdown unverified; generation and lease remain quarantined");
+                if let Err(fault) = rotate(&app, project, None, false).await {
+                    eprintln!(
+                        "M0 shutdown unverified for {} ({}): generation and lease remain quarantined",
+                        project.directory.display(),
+                        fault.1
+                    );
                 }
                 if let Some(config)=&app.schedule {crate::ops::log(config,"service_stopped_review_durable_receipts");}
             }

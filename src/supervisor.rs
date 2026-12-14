@@ -93,6 +93,13 @@ fn snapshot() -> Result<BTreeMap<u32, Identity>> {
     }
 }
 
+/// A zombie has already exited and can no longer be signalled or observed as
+/// work. It occupies a process-table slot only until its parent collects it, so
+/// counting it as a survivor would block every absence proof forever.
+fn zombie(identity: &Identity) -> bool {
+    identity.state.starts_with('Z')
+}
+
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -195,8 +202,12 @@ pub(crate) fn recover_stopped(
     let live = snapshot()?;
     // Never signal a PID loaded from disk, even when its start time matches.
     // Any reuse or surviving owned group is ambiguous and retains quarantine.
-    if known.keys().any(|pid| live.contains_key(pid))
-        || live.values().any(|identity| identity.group == pid)
+    // A zombie is already reaped-pending, not a survivor: the dead leaf is
+    // collected by its own parent, and recovery does not signal it.
+    if known.keys().any(|pid| live.get(pid).is_some_and(|identity| !zombie(identity)))
+        || live
+            .values()
+            .any(|identity| identity.group == pid && !zombie(identity))
     {
         return Ok(None);
     }
@@ -456,9 +467,28 @@ impl Supervisor {
     }
 
     pub(crate) fn stop(&mut self, gate: &Gate) -> Result<Stopped> {
+        let outcome = self.stop_foreground(gate);
+        if outcome.is_err() && self.reapable() {
+            // A failed stop must never leave the captured child unreaped. An
+            // unreaped direct child keeps a process-table entry that makes every
+            // later absence proof — and therefore every lease release or restart
+            // recovery — fail with no signal able to clear it.
+            self.reap();
+        }
+        outcome
+    }
+
+    fn stop_foreground(&mut self, gate: &Gate) -> Result<Stopped> {
         self.observe(gate)?;
-        if self.fault || self.stopped {
+        if self.fault {
             return Err("ambiguous or already stopped generation".into());
+        }
+        if self.stopped {
+            // The captured child was collected by an earlier attempt but the
+            // absence proof did not pass. Re-proving absence signals nothing and
+            // lets a survivor that has since exited release the lease without a
+            // service restart.
+            return self.verify_absent();
         }
         gate.generation_stopping(&self.generation)?;
         // Never reap the group leader before the last signal: its reserved PID
@@ -470,7 +500,7 @@ impl Supervisor {
                 .into_iter()
                 .filter(|group| {
                     live.values().any(|identity| {
-                        identity.group == *group && !identity.state.starts_with('Z')
+                        identity.group == *group && !zombie(identity)
                     })
                 })
                 .collect();
@@ -501,12 +531,24 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(40));
         }
         self.stopped = true;
+        self.verify_absent()
+    }
+
+    /// Release proof: every owned group and every recorded identity must be gone
+    /// or collected. Zombies count as gone because they can no longer run, hold a
+    /// port or touch the repository.
+    fn verify_absent(&self) -> Result<Stopped> {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let live = snapshot()?;
             let groups = self.owned_groups();
-            if live.values().all(|identity| !groups.contains(&identity.group))
-                && self.known.keys().all(|pid| !live.contains_key(pid))
+            if live
+                .values()
+                .all(|identity| zombie(identity) || !groups.contains(&identity.group))
+                && self
+                    .known
+                    .keys()
+                    .all(|pid| live.get(pid).is_none_or(zombie))
             {
                 return Ok(Stopped {
                     generation: self.generation.clone(),
@@ -528,20 +570,59 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+
+    /// The captured child is still provably the process this generation launched,
+    /// so collecting it cannot signal an unrelated process: no identity fault,
+    /// and the live identity either matches or is already gone.
+    fn reapable(&mut self) -> bool {
+        if self.fault {
+            return false;
+        }
+        let main = self.pid();
+        let Some(known) = self.known.get(&main) else {
+            return false;
+        };
+        match snapshot() {
+            Ok(live) => live
+                .get(&main)
+                .is_none_or(|current| current.start == known.start && current.group == known.group),
+            Err(_) => false,
+        }
+    }
+
+    /// Collects the captured child and its private group. The unreaped direct
+    /// child reserves the group ID, so these signals cannot reach an unrelated
+    /// process group.
+    fn reap(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Some(group) = rustix::process::Pid::from_raw(self.pid() as i32) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.kill();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if !self.stopped {
-            // The unreaped direct child still reserves this owned group. This
-            // best-effort cleanup never signals other groups or issues evidence.
-            if let Some(group) = rustix::process::Pid::from_raw(self.pid() as i32) {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            // Best-effort cleanup never issues evidence.
+            self.reap();
         }
     }
 }
@@ -752,6 +833,72 @@ mod tests {
         assert!(!owner.known.contains_key(&unrelated.id()));
         unrelated.kill().unwrap();
         let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn stop_that_cannot_enter_signal_phase_still_reaps_the_captured_child() {
+        let (_root, gate, mut owner) = fixture("exec sleep 60");
+        // A generation that is no longer RUNNING cannot begin signalling, so the
+        // stop fails before the reap loop: the exact window that used to leak an
+        // unreaped zombie.
+        gate.generation_quiescent(owner.generation()).unwrap();
+        gate.generation_stopping(owner.generation()).unwrap();
+        let pid = owner.pid();
+        let mut unrelated = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        assert!(owner.stop(&gate).is_err());
+        assert!(
+            snapshot().unwrap().get(&pid).is_none(),
+            "a failed stop must not leave the captured child running or unreaped"
+        );
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "must not signal another group"
+        );
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+    }
+
+    #[test]
+    fn recovery_ignores_a_zombie_that_can_never_be_signalled() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repository");
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        // A private group whose leader exits without being collected becomes the
+        // zombie that this recovery proof must treat as gone.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let live = snapshot().unwrap();
+            match live.get(&pid) {
+                Some(identity) if zombie(identity) => break,
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "child never became a zombie");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let identities: BTreeMap<u32, Identity> = snapshot()
+            .unwrap()
+            .into_iter()
+            .filter(|(live, _)| *live == pid)
+            .collect();
+        assert_eq!(identities[&pid].group, pid, "private group not established");
+        let proof = recover_stopped(
+            "generation".into(),
+            repository,
+            pid,
+            &serde_json::to_string(&identities).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            proof.is_some(),
+            "an unreaped zombie must not block generation recovery"
+        );
+        let _ = child.try_wait();
     }
 
     #[test]
