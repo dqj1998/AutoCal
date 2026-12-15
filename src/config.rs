@@ -18,6 +18,8 @@ pub(crate) struct Config {
     pub allowed_writers: Vec<String>,
     pub projects: BTreeMap<String, Project>,
     #[serde(default)]
+    pub browser_slots: Vec<String>,
+    #[serde(default)]
     pub direct: Option<Direct>,
     #[serde(default)]
     pub oauth: Option<crate::auth::Credentials>,
@@ -41,6 +43,8 @@ pub(crate) struct Service {
     pub scan_seconds: u64,
     #[serde(default = "retention_days")]
     pub retention_days: u32,
+    #[serde(default = "progress_seconds")]
+    pub progress_seconds: u64,
 }
 
 fn poll_seconds() -> u64 {
@@ -48,6 +52,9 @@ fn poll_seconds() -> u64 {
 }
 fn retention_days() -> u32 {
     30
+}
+fn progress_seconds() -> u64 {
+    60
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -231,6 +238,21 @@ impl Config {
         {
             return Err("invalid_calendar_identity_state_or_trust_config".into());
         }
+        if self.browser_slots.iter().any(|slot| {
+            slot.trim().is_empty()
+                || slot.len() > 120
+                || slot.trim() != slot
+                || slot.chars().any(|c| c.is_control())
+        }) || self.browser_slots.len() > 16
+            || self
+                .browser_slots
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.browser_slots.len()
+        {
+            return Err("invalid_browser_slots".into());
+        }
         for (name, project) in &mut self.projects {
             if self.direct.is_some() && name == DIRECT_ALIAS {
                 continue;
@@ -266,6 +288,7 @@ impl Config {
                 || service.token.len() < 32
                 || !service.token.bytes().all(|b| (0x21..=0x7e).contains(&b))
                 || !(1..=3600).contains(&service.scan_seconds)
+                || !(1..=3600).contains(&service.progress_seconds)
                 || service.retention_days == 0
                 || service.telegram.as_ref().is_some_and(|t| {
                     let digits = t.recipient.strip_prefix('-').unwrap_or(&t.recipient);
@@ -337,7 +360,10 @@ fn validate_project(project: &mut Project, require_verification: bool) -> Result
     }
     if let Some(publish) = &project.publish {
         // `{run}` is a deployment-controlled placeholder, never executor input.
-        let resolved = publish.result_file.to_string_lossy().replace("{run}", "run");
+        let resolved = publish
+            .result_file
+            .to_string_lossy()
+            .replace("{run}", "run");
         let path = std::path::Path::new(&resolved);
         let relative = path.is_relative()
             && !path.as_os_str().is_empty()
@@ -345,9 +371,12 @@ fn validate_project(project: &mut Project, require_verification: bool) -> Result
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)));
         let absolute = path.is_absolute()
-            && path
-                .components()
-                .all(|part| matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)))
+            && path.components().all(|part| {
+                matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
             && path.file_name().is_some();
         if !(relative || absolute)
             || !(200..=299).contains(&publish.expected_status)
@@ -454,6 +483,7 @@ mod tests {
             state_directory: root.path().join("state"),
             allowed_writers: vec!["owner@example.com".into()],
             projects: BTreeMap::new(),
+            browser_slots: vec![],
             direct: Some(Direct {
                 workspace,
                 executor: Executor {
@@ -504,6 +534,7 @@ mod tests {
             state_directory: root.join("state"),
             allowed_writers: vec!["owner@example.com".into()],
             projects: BTreeMap::new(),
+            browser_slots: vec![],
             direct: Some(Direct {
                 workspace,
                 executor: Executor {

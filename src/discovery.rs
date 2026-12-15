@@ -569,11 +569,27 @@ pub(crate) async fn claim_candidates(
             )
             .map_err(storage)?;
         transaction.commit().map_err(storage)?;
+        let task = crate::outbox::task_name(&serde_json::to_string(&event).map_err(storage)?);
+        let description = match crate::outbox::merge_description(
+            &event.description,
+            &crate::outbox::claim_report(&task, &run, &instruction.project),
+        ) {
+            Ok(description) => description,
+            Err(_) => {
+                ledger.state(
+                    &config.calendar_id,
+                    &id,
+                    "NEEDS_REVIEW",
+                    "calendar_description_limit_exceeded",
+                )?;
+                continue;
+            }
+        };
         let mut properties = event.extended_properties.private.clone();
         properties.insert("autocal.run_id".into(), run);
         properties.insert("autocal.claimant".into(), config.claimant.clone());
         properties.insert("autocal.state".into(), "CLAIMED".into());
-        match calendar.claim(&event, properties).await {
+        match calendar.claim(&event, properties, &description).await {
             Err(PatchError::Conflict) => {
                 ledger.state(
                     &config.calendar_id,

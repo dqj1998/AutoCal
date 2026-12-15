@@ -48,7 +48,7 @@ async function fixture() {
   const config = {
     execution_mode: "trusted-account", calendar_id: "tasks@example.com", claimant: "fixture",
     state_directory: join(directory, "state"), allowed_writers: ["writer@example.com"],
-    service: { listen: `127.0.0.1:${listen}`, token: "fixture-gateway-authentication-token-123456", scan_seconds: 1, retention_days: 30,
+    service: { listen: `127.0.0.1:${listen}`, token: "fixture-gateway-authentication-token-123456", scan_seconds: 1, progress_seconds: 1, retention_days: 30,
       telegram: { token_file: join(directory, "MUST_NOT_READ_TELEGRAM_TOKEN"), recipient: "12345" } },
     projects: { demo: {
       directory: repo, verification_version: "v1", covered_instructions: [
@@ -277,6 +277,99 @@ test("registered screenshot is decoded, frozen and delivered separately from the
     assert.deepEqual(readFileSync(frozen), bytes);
     assert.deepEqual(f.query("SELECT channel,part FROM delivery_outbox ORDER BY channel,part").map((r) => [r.channel, r.part]),
       [["calendar", 0], ["telegram", 0], ["telegram", 1]]);
+  } finally { await f.close(); }
+});
+
+test("Calendar status is visible from CLAIMED, updated while executing, and final within Google limit", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.setEvents([f.event("progress", "fixture slow")]); await f.start();
+    const readEvent = () => JSON.parse(readFileSync(join(f.directory, "calendar.json"))).events[0];
+    await wait(() => readEvent().description.includes("AutoCal CLAIMED"), 10_000);
+    await wait(() => readEvent().description.includes("AutoCal EXECUTING"), 10_000);
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result, 15_000));
+    assert.equal(result.status, "SUCCEEDED", f.log());
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase NOT IN ('DELIVERED','NOT_CLAIMED')").length === 0);
+    const event = readEvent();
+    assert.match(event.description, /^fixture slow\n/);
+    assert.match(event.description, /AutoCal SUCCEEDED/);
+    assert.match(event.description, /Reason: configured_requirements_verified/);
+    assert.ok([...event.description].length <= 8192);
+    assert.equal(event.extendedProperties.private["autocal.state"], "SUCCEEDED");
+  } finally { await f.close(); }
+});
+
+test("two different repositories execute in parallel while the same repository stays serialized", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    const other = join(f.directory, "other");
+    const cloned = spawnSync("/usr/bin/git", ["clone", "--quiet", "--local", f.repo, other]);
+    assert.equal(cloned.status, 0);
+    const settings = structuredClone(f.config.projects.demo);
+    settings.directory = other;
+    settings.verification[0].directory = other;
+    settings.executor.url = `http://127.0.0.1:${await port()}`;
+    settings.executor.supervisor.runtime_directory = join(f.directory, "other-runtime");
+    f.config.projects.other = settings;
+    privateJSON(join(f.directory, "config.json"), f.config);
+    const first = f.event("parallel-a", "fixture slow");
+    const second = f.event("parallel-b", "fixture slow");
+    second.summary = "[other] Synthetic verification";
+    f.setEvents([first, second]); await f.start();
+    await wait(() => {
+      const active = f.query("SELECT event_id FROM event_instances WHERE phase='EXECUTING'");
+      return new Set(active.map((row) => row.event_id)).size === 2;
+    }, 10_000);
+    const results = await wait(() => {
+      const rows = f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL");
+      return rows.length === 2 ? rows.map((row) => JSON.parse(row.result)) : null;
+    }, 15_000);
+    assert.deepEqual(results.map((r) => r.status).sort(), ["SUCCEEDED", "SUCCEEDED"]);
+    assert.equal(new Set(results.map((r) => r.project)).size, 2);
+  } finally { await f.close(); }
+});
+
+test("three parallel repositories receive three distinct reserved browser selectors", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    const projects = { demo: f.config.projects.demo };
+    for (const name of ["other", "third"]) {
+      const directory = join(f.directory, name);
+      const cloned = spawnSync("/usr/bin/git", ["clone", "--quiet", "--local", f.repo, directory]);
+      assert.equal(cloned.status, 0);
+      const settings = structuredClone(f.config.projects.demo);
+      settings.directory = directory;
+      settings.verification[0].directory = directory;
+      settings.executor.url = `http://127.0.0.1:${await port()}`;
+      settings.executor.supervisor.runtime_directory = join(f.directory, `${name}-runtime`);
+      projects[name] = settings;
+    }
+    f.config.projects = projects;
+    f.config.browser_slots = ["Profile 1", "Profile 2", "Profile 3"];
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents(["demo", "other", "third"].map((name, index) => {
+      const event = f.event(`browser-${index}`, "fixture slow");
+      if (name !== "demo") event.summary = `[${name}] Synthetic verification`;
+      return event;
+    }));
+    await f.start();
+    await wait(() => new Set(f.query("SELECT event_id FROM event_instances WHERE phase='EXECUTING'").map((r) => r.event_id)).size === 3, 10_000);
+    const results = await wait(() => {
+      const rows = f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL");
+      return rows.length === 3 ? rows.map((row) => JSON.parse(row.result)) : null;
+    }, 15_000);
+    assert.deepEqual(results.map((r) => r.status), ["SUCCEEDED", "SUCCEEDED", "SUCCEEDED"]);
+    const selected = new Set();
+    for (const settings of Object.values(projects)) {
+      const state = JSON.parse(readFileSync(join(settings.executor.supervisor.runtime_directory, "data/synthetic-service.json")));
+      const prompt = state.sessions[0].messages.find((message) => message.type === "user").text;
+      const match = prompt.match(/BrowserSkill browser selector for this run: `([^`]+)`/);
+      assert.ok(match, prompt);
+      assert.ok(f.config.browser_slots.includes(match[1]));
+      assert.ok(prompt.includes(`--browser "${match[1]}"`));
+      selected.add(match[1]);
+    }
+    assert.equal(selected.size, 3);
   } finally { await f.close(); }
 });
 

@@ -270,6 +270,7 @@ fn fixture() -> (tempfile::TempDir, Config, Ledger) {
         state_directory: root.path().join("state"),
         allowed_writers: vec!["owner@example.com".into()],
         direct: None,
+        browser_slots: vec![],
         projects: BTreeMap::from([(
             "demo".into(),
             Project {
@@ -373,6 +374,7 @@ impl Calendar for Fake {
         &self,
         event: &Event,
         properties: BTreeMap<String, String>,
+        description: &str,
     ) -> std::result::Result<(), PatchError> {
         self.patches.set(self.patches.get() + 1);
         match self.mode.get() {
@@ -390,6 +392,7 @@ impl Calendar for Fake {
             .find(|server| server.id == event.id)
             .unwrap();
         assert_eq!(server.etag, event.etag);
+        server.description = description.into();
         server.extended_properties.private = properties;
         server.etag = "\"v2\"".into();
         if self.mode.get() == 5 {
@@ -476,6 +479,13 @@ async fn pagination_restart_boundaries_overlap_and_long_event_filter() {
     );
     assert_eq!(phase(&ledger, &config, "due"), "CLAIMED");
     assert_eq!(phase(&ledger, &config, "boundary"), "CLAIMED");
+    {
+        let claimed = fake.events.borrow();
+        let due = claimed.iter().find(|event| event.id == "due").unwrap();
+        assert!(due.description.starts_with("Run the checks"));
+        assert!(due.description.contains("AutoCal CLAIMED"));
+        assert!(due.description.contains("Project: demo"));
+    }
     assert_eq!(
         fake.queries.borrow()[0],
         (NOW - LATE_MS - 1000, NOW + 1000, None)

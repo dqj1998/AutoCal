@@ -138,6 +138,7 @@ pub(crate) trait Calendar {
         &self,
         event: &Event,
         properties: BTreeMap<String, String>,
+        description: &str,
     ) -> std::result::Result<(), PatchError>;
     async fn result(
         &self,
@@ -400,6 +401,7 @@ impl Calendar for GoogleCalendar {
         &self,
         event: &Event,
         properties: BTreeMap<String, String>,
+        description: &str,
     ) -> std::result::Result<(), PatchError> {
         let response = self
             .client
@@ -410,7 +412,9 @@ impl Calendar for GoogleCalendar {
             .bearer_auth(&self.token)
             .header(reqwest::header::IF_MATCH, &event.etag)
             .query(&[("sendUpdates", "none")])
-            .json(&json!({"extendedProperties": {"private": properties}}))
+            .json(
+                &json!({"description": description, "extendedProperties": {"private": properties}}),
+            )
             .send()
             .await
             .map_err(|_| PatchError::Unknown)?;
@@ -584,7 +588,8 @@ mod tests {
             client
                 .claim(
                     &event,
-                    BTreeMap::from([("autocal.run_id".into(), "run".into())])
+                    BTreeMap::from([("autocal.run_id".into(), "run".into())]),
+                    "AutoCal CLAIMED"
                 )
                 .await,
             Err(PatchError::Unknown)
@@ -606,7 +611,10 @@ mod tests {
         assert!(observed[3].1.ends_with("/events/instance?sendUpdates=none"));
         assert_eq!(
             observed[3].2,
-            json!({"extendedProperties":{"private":{"autocal.run_id":"run"}}})
+            json!({
+                "description": "AutoCal CLAIMED",
+                "extendedProperties":{"private":{"autocal.run_id":"run"}}
+            })
         );
         server.abort();
         let _ = server.await;

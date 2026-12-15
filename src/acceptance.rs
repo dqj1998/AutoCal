@@ -102,14 +102,14 @@ pub(crate) fn run(path: &Path) -> Result<()> {
                 ("autocal.run_id".into(),nonce.clone()),("autocal.claimant".into(),config.claimant.clone()),
                 ("autocal.state".into(),"CLAIMED".into())
             ]));
-            let claim=calendar.claim(&event,props.clone()).await;
+            let claim=calendar.claim(&event,props.clone(),&event.description).await;
             if !matches!(claim,Ok(())|Err(PatchError::Unknown)) {return Err("acceptance_claim_rejected".into());}
             let claimed=calendar.get(&id).await?;
             if claimed.extended_properties.private.get("autocal.run_id")!=Some(&nonce)
                 || claimed.description!=event.description {return Err("acceptance_claim_readback_mismatch".into());}
             receipt["events"][index]["claim_verified"]=json!(true);
             // The stale If-Match is intentionally sent only to this owned, allowlisted test ID.
-            if !matches!(calendar.claim(&event,props).await,Err(PatchError::Conflict)) {
+            if !matches!(calendar.claim(&event,props,&event.description).await,Err(PatchError::Conflict)) {
                 return Err("acceptance_expected_stale_etag_412".into());
             }
             receipt["events"][index]["stale_etag_412"]=json!(true);

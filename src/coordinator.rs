@@ -245,15 +245,14 @@ fn check_info(app: &App, project: &Project, info: &[u8]) -> std::result::Result<
     // The executor is checked against the version reported by the binary that
     // was actually launched, not a pinned release. A read-only/external executor
     // has no owned process to compare against and is left unverified (legacy mode).
-    if let Some((pid, expected_version)) = supervised_identity(app, project)? {
-        if value["pid"].as_u64() != Some(u64::from(pid))
-            || expected_version.is_some_and(|version| value["version"] != version)
-        {
-            return Err(Fault(
-                StatusCode::BAD_GATEWAY,
-                "executor version or owned PID mismatch",
-            ));
-        }
+    if let Some((pid, expected_version)) = supervised_identity(app, project)?
+        && (value["pid"].as_u64() != Some(u64::from(pid))
+            || expected_version.is_some_and(|version| value["version"] != version))
+    {
+        return Err(Fault(
+            StatusCode::BAD_GATEWAY,
+            "executor version or owned PID mismatch",
+        ));
     }
     Ok(())
 }
@@ -1067,11 +1066,7 @@ async fn known_sessions(
 /// Terminates every shell command still registered for one executor location.
 /// Shells outlive an idle session when the model abandons background work, so
 /// both the stop path and the run finalizer have to close them explicitly.
-async fn close_shells(
-    app: &App,
-    project: &Project,
-    query: &str,
-) -> std::result::Result<(), Fault> {
+async fn close_shells(app: &App, project: &Project, query: &str) -> std::result::Result<(), Fault> {
     let shells = data_gone(app, project, &format!("/api/shell?{query}"))
         .await?
         .unwrap_or_else(|| json!([]));
@@ -1271,32 +1266,50 @@ async fn rotate(
     .map_err(|_| storage_fault())?
 }
 
-async fn reconcile(app: &App) -> std::result::Result<(), Fault> {
+async fn reconcile(app: Arc<App>) -> std::result::Result<(), Fault> {
     let _operation = app.lifecycle.lock().await;
     if !app
         .projects
         .values()
         .any(|project| project.supervisor.is_some())
     {
-        return expire(app).await;
+        return expire(&app).await;
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
     for project in app
         .projects
         .values()
         .filter(|project| project.supervisor.is_some())
     {
         if seen.insert(project.directory.clone()) {
-            reconcile_project(app, project).await?;
+            let app = app.clone();
+            let project = project.clone();
+            tasks.spawn(async move { reconcile_project(&app, &project).await });
         }
+    }
+    let mut first_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        let outcome = match joined {
+            Ok(result) => result,
+            Err(_) => Err(storage_fault()),
+        };
+        if let Err(fault) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(fault);
+        }
+    }
+    if let Some(fault) = first_error {
+        return Err(fault);
     }
     if app
         .schedule
         .as_ref()
         .is_some_and(|config| !config.service.as_ref().is_some_and(|s| s.manual_only))
     {
-        execution::admit(app).await?;
-        execution::healthy(app).await?;
+        execution::admit(&app).await?;
+        execution::healthy(&app).await?;
     }
     Ok(())
 }
@@ -1448,7 +1461,7 @@ fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
                 loop {
                     interval.tick().await;
                     if watchdog_stopping.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                    if let Err(fault)=reconcile(&watchdog_app).await {
+                    if let Err(fault)=reconcile(watchdog_app.clone()).await {
                         eprintln!("M0 lifecycle reconciliation failed; uncertain leases remain blocked");
                         eprintln!("AutoCal lifecycle reason: {}",fault.1);
                         if let Some(config)=&watchdog_app.schedule {crate::ops::log_detail(config,"lifecycle_reconciliation_failed_lease_retained",fault.1);}
