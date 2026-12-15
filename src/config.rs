@@ -135,9 +135,11 @@ pub(crate) struct Preflight {
     pub stdout_contains: Vec<String>,
 }
 
-/// Publishing result contract. The executor writes `result_file` under its
-/// workspace; AutoCal re-opens every published URL in the same logged-in
-/// browser and never trusts the executor's own claim of success.
+/// Publishing result contract. The executor writes `result_file`; AutoCal
+/// re-opens every published URL in the same logged-in browser and never trusts
+/// the executor's own claim of success. `result_file` is either workspace
+/// relative or absolute with a `{run}` placeholder, so a run outside the
+/// worktree gets its own file instead of a shared one that can go stale.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publish {
@@ -155,6 +157,21 @@ pub(crate) struct Publish {
 
 fn publish_status() -> u16 {
     200
+}
+
+impl Publish {
+    /// Resolve the result file for one run. Absolute paths keep the `{run}`
+    /// placeholder expanded; workspace-relative paths stay relative to the
+    /// run's private copy so sandboxed runs never share a result file.
+    pub(crate) fn result_path(&self, workspace: &Path, run: &str) -> PathBuf {
+        let raw = self.result_file.to_string_lossy();
+        let path = PathBuf::from(raw.replace("{run}", run));
+        if path.is_absolute() {
+            path
+        } else {
+            workspace.join(path)
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -319,13 +336,20 @@ fn validate_project(project: &mut Project, require_verification: bool) -> Result
         }
     }
     if let Some(publish) = &project.publish {
-        let relative = publish.result_file.is_relative()
-            && !publish.result_file.as_os_str().is_empty()
-            && !publish
-                .result_file
+        // `{run}` is a deployment-controlled placeholder, never executor input.
+        let resolved = publish.result_file.to_string_lossy().replace("{run}", "run");
+        let path = std::path::Path::new(&resolved);
+        let relative = path.is_relative()
+            && !path.as_os_str().is_empty()
+            && path
                 .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)));
-        if !relative
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let absolute = path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)))
+            && path.file_name().is_some();
+        if !(relative || absolute)
             || !(200..=299).contains(&publish.expected_status)
             || publish
                 .url_contains
@@ -460,5 +484,95 @@ mod tests {
         config.validate().unwrap();
         assert!(config.projects.contains_key(DIRECT_ALIAS));
         config.validate().unwrap();
+    }
+
+    fn direct_config(root: &std::path::Path, result_file: &str) -> Config {
+        let workspace = root.join("direct");
+        fs::create_dir(&workspace).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["init", "--quiet"])
+                .arg(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        Config {
+            execution_mode: "trusted-account".into(),
+            calendar_id: "calendar@example.com".into(),
+            claimant: "test".into(),
+            state_directory: root.join("state"),
+            allowed_writers: vec!["owner@example.com".into()],
+            projects: BTreeMap::new(),
+            direct: Some(Direct {
+                workspace,
+                executor: Executor {
+                    url: "http://127.0.0.1:49200".into(),
+                    password: "test".into(),
+                    supervisor: crate::supervisor::Config {
+                        executable: "/usr/bin/true".into(),
+                        runtime_directory: root.join("runtime"),
+                        mcp_servers: vec![],
+                    },
+                    model: Model {
+                        provider: "test".into(),
+                        id: "test".into(),
+                    },
+                    permissions: vec![],
+                },
+                verification_version: "direct-v1".into(),
+                verification: vec![],
+                run_budget_seconds: 900,
+                preflight: vec![],
+                publish: Some(Publish {
+                    result_file: result_file.into(),
+                    expected_status: 200,
+                    url_contains: vec![],
+                    page_contains: vec![],
+                }),
+            }),
+            oauth: None,
+            service: None,
+            acceptance_window: None,
+            handoff_regression: None,
+        }
+    }
+
+    #[test]
+    fn publish_result_file_accepts_workspace_relative_and_absolute_templates() {
+        for (name, result_file) in [
+            ("relative", "publish-result.json"),
+            (
+                "absolute",
+                "/Users/example/HDD/autocal-results/{run}/autocal-result.json",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = direct_config(root.path(), result_file);
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let publish = config.direct.as_ref().unwrap().publish.as_ref().unwrap();
+            let resolved = publish.result_path(std::path::Path::new("/w"), "run1");
+            let expected = if result_file.starts_with('/') {
+                "/Users/example/HDD/autocal-results/run1/autocal-result.json".to_string()
+            } else {
+                format!("/w/{result_file}")
+            };
+            assert_eq!(resolved.display().to_string(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn publish_result_file_rejects_parent_components_and_bare_root() {
+        for result_file in ["../autocal-result.json", "/", "/Users/../tmp/a.json"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = direct_config(root.path(), result_file);
+            assert_eq!(
+                config.validate().err().map(|error| error.to_string()),
+                Some("invalid_publish_contract".into()),
+                "{result_file}"
+            );
+        }
     }
 }

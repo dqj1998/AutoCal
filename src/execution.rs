@@ -337,6 +337,9 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let run_directory = root.join(&run);
     supervisor::private_directory(&run_directory).map_err(|_| storage_fault())?;
     supervisor::private_directory(&run_directory.join("incoming")).map_err(|_| storage_fault())?;
+    if let Some(publish) = &settings.publish {
+        result_directory(publish, &workspace, &run).map_err(|_| storage_fault())?;
+    }
     let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
         "workspace":workspace.to_string_lossy(),
         "verification_version":settings.verification_version,
@@ -508,8 +511,8 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     text.push_str(&crate::attachments::prompt_fragment(&delivered));
     if let Some(publish) = &settings.publish {
         text.push_str(&format!(
-            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"published\":[{{\"platform\":\"...\",\"url\":\"https://...\"}}],\"drafts\":[]}}. AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
-            workspace.join(&publish.result_file).display()
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish, and list every published URL otherwise. AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
+            publish.result_path(&workspace, &run).display()
         ));
     }
     let submitted = upstream(
@@ -795,20 +798,57 @@ fn browser_page(
     })
 }
 
+/// Create the result directory before dispatch when the contract points outside
+/// the workspace. A dedicated per-run file can never be read as a stale result
+/// from an earlier run, unlike a single shared path.
+fn result_directory(
+    publish: &crate::config::Publish,
+    workspace: &std::path::Path,
+    run: &str,
+) -> std::result::Result<(), &'static str> {
+    let path = publish.result_path(workspace, run);
+    if !path.is_absolute() {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or("result_path_parent_missing")?;
+    let mut missing = Vec::new();
+    let mut current = parent;
+    while std::fs::symlink_metadata(current).is_err() {
+        missing.push(current.to_path_buf());
+        current = current.parent().ok_or("result_path_root_missing")?;
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    for directory in missing.iter().rev() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .map_err(|_| "result_directory_create_failed")?;
+    }
+    supervisor::private_directory(parent).map_err(|_| "result_directory_unavailable")
+}
+
 pub(crate) async fn review_publish(
     workspace: &std::path::Path,
     publish: &crate::config::Publish,
     scope: &str,
+    run: &str,
 ) -> (Value, Option<&'static str>) {
-    let path = workspace.join(&publish.result_file);
+    let path = publish.result_path(workspace, run);
     let mut entries = Vec::new();
     let mut drafts = Vec::new();
+    let mut finished = false;
     let mut read_error = None;
     match tokio::fs::read(&path).await {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) => {
                 if value.get("published").is_none() || value.get("drafts").is_none() {
                     read_error = Some("publish_result_incomplete");
+                }
+                match value.get("finished") {
+                    None => {}
+                    Some(flag) if flag == true => finished = true,
+                    Some(flag) if flag == false => {}
+                    Some(_) => read_error = Some("publish_result_incomplete"),
                 }
                 entries = value["published"].as_array().cloned().unwrap_or_default();
                 drafts = value["drafts"].as_array().cloned().unwrap_or_default();
@@ -817,9 +857,22 @@ pub(crate) async fn review_publish(
         },
         Err(_) => read_error = Some("publish_result_missing"),
     }
+    let drafts_left = !drafts.is_empty();
+    // A finished run with nothing to publish has no URL to re-open, so it never
+    // touches the browser and never claims published-URL verification.
+    if read_error.is_none() && finished && entries.is_empty() && !drafts_left {
+        let evidence = json!({
+            "result_file": path,
+            "finished": true,
+            "checks": [],
+            "drafts": [],
+            "read_error": Value::Null
+        });
+        return (evidence, None);
+    }
     let Some(bsk) = bsk_binary() else {
         return (
-            json!({"result_file": publish.result_file, "error": "publish_verifier_unavailable"}),
+            json!({"result_file": path, "error": "publish_verifier_unavailable"}),
             Some("publish_verifier_unavailable"),
         );
     };
@@ -896,25 +949,36 @@ pub(crate) async fn review_publish(
         })
         .await;
     }
-    let drafts_left = !drafts.is_empty();
     let evidence = json!({
-        "result_file": publish.result_file,
+        "result_file": path,
+        "finished": finished && entries.is_empty(),
         "checks": checks,
         "drafts": drafts,
         "read_error": read_error
     });
     let reason = if let Some(error) = read_error {
         Some(error)
-    } else if entries.is_empty() {
-        Some("publish_result_empty")
     } else if drafts_left {
         Some("publish_drafts_left")
+    } else if entries.is_empty() {
+        Some("publish_result_empty")
     } else if checks.iter().all(|check| check["passed"] == true) {
         None
     } else {
         Some("published_url_verification_failed")
     };
     (evidence, reason)
+}
+
+/// Status for a verification outcome that ran the publish review. An executor
+/// that declares `finished` with nothing published is recorded as FINISHED: the
+/// run is over, but no URL was independently re-opened, so it is not SUCCEEDED.
+fn publish_outcome(reason: Option<&'static str>, evidence: &Value) -> (&'static str, &'static str) {
+    match reason {
+        None if evidence["finished"] == true => ("FINISHED", "finished_without_publication"),
+        None => ("SUCCEEDED", "published_urls_verified"),
+        Some(reason) => ("UNVERIFIED", reason),
+    }
 }
 
 async fn verify_publish(
@@ -925,12 +989,17 @@ async fn verify_publish(
     publish: &crate::config::Publish,
     evidence: &mut Value,
 ) -> std::result::Result<(), Fault> {
-    let (publish_evidence, reason) =
-        review_publish(workspace, publish, &supervisor::browser_scope(&project.directory)).await;
+    let (publish_evidence, reason) = review_publish(
+        workspace,
+        publish,
+        &supervisor::browser_scope(&project.directory),
+        &run.run_id,
+    )
+    .await;
     evidence["publish"] = publish_evidence;
-    let (status, reason) = match reason {
-        None => ("SUCCEEDED", "published_urls_verified"),
-        Some(reason) => ("UNVERIFIED", reason),
+    let (status, reason) = {
+        let publish = &evidence["publish"];
+        publish_outcome(reason, publish)
     };
     stop_with_result(
         app,
@@ -1460,5 +1529,78 @@ mod tests {
             serde_json::json!({"id":"b","type":"idle","outcome":null,"time":{"created":500}}),
         ];
         assert!(newest_terminal(&non_terminal, 100).is_none());
+    }
+
+    #[test]
+    fn publish_outcome_separates_finished_from_verified_publication() {
+        assert_eq!(
+            publish_outcome(None, &json!({"finished": true})),
+            ("FINISHED", "finished_without_publication")
+        );
+        assert_eq!(
+            publish_outcome(None, &json!({"finished": false})),
+            ("SUCCEEDED", "published_urls_verified")
+        );
+        assert_eq!(
+            publish_outcome(Some("publish_result_empty"), &json!({"finished": true})),
+            ("UNVERIFIED", "publish_result_empty")
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_result_without_published_urls_skips_the_browser() {
+        let root = tempfile::tempdir().unwrap();
+        let publish = crate::config::Publish {
+            result_file: root
+                .path()
+                .join("autocal-results/{run}/autocal-result.json")
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+            expected_status: 200,
+            url_contains: vec![],
+            page_contains: vec![],
+        };
+        let run = "run1";
+        let directory = root.path().join("autocal-results").join(run);
+        result_directory(&publish, root.path(), run).unwrap();
+        std::fs::write(
+            directory.join("autocal-result.json"),
+            br#"{"finished":true,"published":[],"drafts":[]}"#,
+        )
+        .unwrap();
+        let (evidence, reason) = review_publish(root.path(), &publish, "test-scope", run).await;
+        assert_eq!(reason, None);
+        assert_eq!(evidence["finished"], true);
+        assert_eq!(evidence["checks"], json!([]));
+        assert_eq!(
+            evidence["result_file"].as_str().unwrap(),
+            directory.join("autocal-result.json").to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn result_directory_is_created_private_and_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let publish = crate::config::Publish {
+            result_file: root
+                .path()
+                .join("results/{run}/autocal-result.json")
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+            expected_status: 200,
+            url_contains: vec![],
+            page_contains: vec![],
+        };
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        result_directory(&publish, &workspace, "run1").unwrap();
+        let directory = root.path().join("results").join("run1");
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&directory).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o077, 0);
+        assert!(!workspace.join("autocal-result.json").exists());
     }
 }
