@@ -551,7 +551,7 @@ async fn admit_candidate(
     }
     if let Some(publish) = &settings.publish {
         text.push_str(&format!(
-            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish, and list every published URL otherwise. AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish. When the run did publish, put each item in \"published\" as an object with its platform and URL, for example {{\"finished\":true,\"published\":[{{\"platform\":\"youtube\",\"url\":\"https://...\"}}],\"drafts\":[]}} (a bare URL string is also accepted). AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
             publish.result_path(&workspace, &run).display()
         ));
     }
@@ -894,6 +894,58 @@ fn result_directory(
     supervisor::private_directory(parent).map_err(|_| "result_directory_unavailable")
 }
 
+/// Extract the published URL and platform from one `published` entry.
+///
+/// The documented shape is an object (`{"platform":"youtube","url":"https://..."}`),
+/// but agents also naturally write bare URL strings. Accept both and infer the
+/// platform from the URL host when it is omitted.
+fn published_entry(entry: &Value) -> (&str, &str) {
+    if let Some(url) = entry.as_str() {
+        return (url, platform_for_url(url));
+    }
+    let url = entry["url"].as_str().unwrap_or("");
+    let platform = entry["platform"]
+        .as_str()
+        .filter(|platform| !platform.is_empty())
+        .unwrap_or_else(|| platform_for_url(url));
+    (url, platform)
+}
+
+fn platform_for_url(url: &str) -> &'static str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com") {
+        "youtube"
+    } else if host == "x.com" || host == "twitter.com" || host.ends_with(".twitter.com") {
+        "x"
+    } else if host == "bilibili.com" || host.ends_with(".bilibili.com") || host == "b23.tv" {
+        "bilibili"
+    } else if host == "note.com" || host.ends_with(".note.com") {
+        "note"
+    } else if host == "zenn.dev" {
+        "zenn"
+    } else if host == "qiita.com" {
+        "qiita"
+    } else if host == "medium.com" || host.ends_with(".medium.com") {
+        "medium"
+    } else if host == "github.com" || host == "gist.github.com" {
+        "github"
+    } else if host == "linkedin.com" || host.ends_with(".linkedin.com") {
+        "linkedin"
+    } else if host == "facebook.com" || host.ends_with(".facebook.com") || host == "fb.com" {
+        "facebook"
+    } else if host == "instagram.com" || host.ends_with(".instagram.com") {
+        "instagram"
+    } else if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        "tiktok"
+    } else {
+        "unknown"
+    }
+}
+
 pub(crate) async fn review_publish(
     workspace: &std::path::Path,
     publish: &crate::config::Publish,
@@ -946,13 +998,17 @@ pub(crate) async fn review_publish(
     };
     let mut checks = Vec::new();
     for entry in &entries {
-        let url = entry["url"].as_str().unwrap_or("");
-        let platform = entry["platform"].as_str().unwrap_or("unknown");
+        let (url, platform) = published_entry(entry);
         let mut check = json!({
             "platform": platform,
             "url": url,
             "passed": false
         });
+        if url.is_empty() {
+            check["reason"] = json!("url_missing");
+            checks.push(check);
+            continue;
+        }
         if !(url.starts_with("http://") || url.starts_with("https://"))
             || !publish.url_contains.iter().all(|text| url.contains(text))
         {
@@ -1621,6 +1677,28 @@ mod tests {
             publish_outcome(Some("publish_result_empty"), &json!({"finished": true})),
             ("UNVERIFIED", "publish_result_empty")
         );
+    }
+
+    #[test]
+    fn published_entries_accept_strings_and_objects() {
+        assert_eq!(
+            published_entry(&json!("https://www.youtube.com/watch?v=abc")),
+            ("https://www.youtube.com/watch?v=abc", "youtube")
+        );
+        assert_eq!(
+            published_entry(&json!({"platform":"medium","url":"https://example.com/post"})),
+            ("https://example.com/post", "medium")
+        );
+        assert_eq!(
+            published_entry(&json!({"url":"https://youtu.be/abc"})),
+            ("https://youtu.be/abc", "youtube")
+        );
+        assert_eq!(
+            published_entry(&json!({"platform":"", "url":"https://x.com/user/status/1"})),
+            ("https://x.com/user/status/1", "x")
+        );
+        assert_eq!(published_entry(&json!({})), ("", "unknown"));
+        assert_eq!(published_entry(&json!(42)), ("", "unknown"));
     }
 
     #[tokio::test]
