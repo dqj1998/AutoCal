@@ -168,7 +168,7 @@ description as soon as a claim is verified (`AutoCal CLAIMED`, task, run,
 project and a short status). While a run is active, the scheduler refreshes the
 same block every `service.progress_seconds` (default 60) or when the phase
 changes, through `PREPARING`, `DISPATCHING`, `EXECUTING`, `VERIFYING` and
-`STOPPING`. The terminal delivery replaces the block with the final status
+`STOPPING`. The `Updated:` line is rendered in Japan Standard Time (`+09:00`). The terminal delivery replaces the block with the final status
 summary. Every write preserves user text outside the block and caps the whole
 description at Google Calendar's 8192-character limit by truncating only the
 AutoCal block. `autocal.state` stays `CLAIMED` during execution; live progress

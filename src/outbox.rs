@@ -298,7 +298,10 @@ pub(crate) fn progress_report(
     let seconds = elapsed_ms.max(0) / 1000;
     let (minutes, seconds) = (seconds / 60, seconds % 60);
     let updated = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(updated_ms)
-        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .map(|date| {
+            date.with_timezone(&chrono_tz::Asia::Tokyo)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        })
         .unwrap_or_else(|| updated_ms.to_string());
     format!(
         "AutoCal {phase}\nTask: {task}\nRun: {run}\nProject: {project}\nStatus: {status}\nElapsed: {minutes}m {seconds}s\nUpdated: {updated}"
@@ -1092,6 +1095,22 @@ mod tests {
         document.document = true;
         assert_eq!(parts(&[document])[0]["method"], "sendDocument");
     }
+    #[test]
+    fn progress_report_updated_time_uses_japan_standard_time() {
+        let report = progress_report(
+            "EXECUTING",
+            "A task",
+            "run-1",
+            "demo",
+            65_000,
+            1_797_332_253_000,
+        );
+        assert!(
+            report.ends_with("\nUpdated: 2026-12-15T19:57:33+09:00"),
+            "unexpected report: {report}"
+        );
+    }
+
     #[test]
     fn merges_progress_then_final_within_google_calendar_limit() {
         let user = format!("Keep this instruction.\n{}", "x".repeat(7000));
