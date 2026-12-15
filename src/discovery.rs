@@ -225,6 +225,7 @@ impl Ledger {
                 calendar_id TEXT NOT NULL, event_id TEXT NOT NULL,
                 event_json TEXT NOT NULL, phase TEXT NOT NULL, reason TEXT NOT NULL,
                 run_id TEXT UNIQUE, snapshot TEXT, claim_etag TEXT,
+                revived INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(calendar_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS discovery_acceptance_scope (
@@ -235,6 +236,24 @@ impl Ledger {
             );",
             )
             .map_err(storage)?;
+        let has_revived = gate
+            .connection()
+            .prepare("PRAGMA table_info(event_instances)")
+            .map_err(storage)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage)?
+            .iter()
+            .any(|name| name == "revived");
+        if !has_revived {
+            gate.connection()
+                .execute(
+                    "ALTER TABLE event_instances ADD COLUMN revived INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(storage)?;
+        }
         let scope = serde_json::to_string(&config.acceptance_window).map_err(storage)?;
         gate.connection()
             .execute(
@@ -334,26 +353,37 @@ impl Ledger {
             .optional()
             .map_err(storage)?;
         let revived = prior.as_ref().is_some_and(|(prior_phase, prior_json)| {
-            prior_phase == "MISSED"
-                && match (
-                    serde_json::from_str::<Event>(prior_json)
-                        .ok()
-                        .and_then(|prior| prior.start.milliseconds().ok()),
-                    event.start.milliseconds().ok(),
-                ) {
-                    (Some(previous), Some(current)) => previous != current,
-                    _ => false,
-                }
+            matches!(
+                prior_phase.as_str(),
+                "MISSED"
+                    | "REJECTED"
+                    | "CANCELLED"
+                    | "BLOCKED"
+                    | "SUCCEEDED"
+                    | "UNVERIFIED"
+                    | "FAILED"
+                    | "FINISHED"
+                    | "NEEDS_REVIEW"
+            ) && match (
+                serde_json::from_str::<Event>(prior_json)
+                    .ok()
+                    .and_then(|prior| prior.start.milliseconds().ok()),
+                event.start.milliseconds().ok(),
+            ) {
+                (Some(previous), Some(current)) => previous != current,
+                _ => false,
+            }
         });
         if revived {
-            // A missed event that the user moved to a new start is a fresh
-            // intent. Drop the failed run identity so the new claim cannot
-            // collide with the already-finalized missed run.
+            // An event moved to a new start is a fresh intent from the user,
+            // even when it still carries terminal state from the old run. Drop
+            // the old run identity and allow owned stale markers to be replaced
+            // on the next claim.
             self.gate
                 .connection()
                 .execute(
                     "UPDATE event_instances
-                 SET event_json=?3,phase=?4,reason=?5,run_id=NULL,snapshot=NULL,claim_etag=NULL
+                 SET event_json=?3,phase=?4,reason=?5,run_id=NULL,snapshot=NULL,claim_etag=NULL,revived=1
                  WHERE calendar_id=?1 AND event_id=?2",
                     params![config.calendar_id, event.id, event_json, phase, reason],
                 )
@@ -529,10 +559,23 @@ pub(crate) async fn claim_candidates(
             ledger.state(&config.calendar_id, &id, "MISSED", "expired_before_claim")?;
             continue;
         }
-        if ["autocal.run_id", "autocal.state", "autocal.claimant"]
+        let revived: bool = ledger
+            .gate
+            .connection()
+            .query_row(
+                "SELECT revived FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
+                params![config.calendar_id, &id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(storage)?
+            != 0;
+        let has_markers = ["autocal.run_id", "autocal.state", "autocal.claimant"]
             .iter()
-            .any(|key| event.extended_properties.private.contains_key(*key))
-        {
+            .any(|key| event.extended_properties.private.contains_key(*key));
+        let reclaimable_markers = revived
+            && event.extended_properties.private.get("autocal.claimant")
+                == Some(&config.claimant);
+        if has_markers && !reclaimable_markers {
             ledger.state(
                 &config.calendar_id,
                 &id,
@@ -586,6 +629,9 @@ pub(crate) async fn claim_candidates(
             }
         };
         let mut properties = event.extended_properties.private.clone();
+        if reclaimable_markers {
+            properties.retain(|key, _| !key.starts_with("autocal."));
+        }
         properties.insert("autocal.run_id".into(), run);
         properties.insert("autocal.claimant".into(), config.claimant.clone());
         properties.insert("autocal.state".into(), "CLAIMED".into());

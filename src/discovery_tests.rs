@@ -709,6 +709,123 @@ async fn missed_event_is_revived_only_when_its_start_changes() {
 }
 
 #[tokio::test]
+async fn moved_event_with_own_terminal_markers_is_rearmed_and_cleaned() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![event("moved", NOW - 60_000)]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute(
+            "UPDATE event_instances SET phase='FAILED',reason='operator_retry',
+           run_id='old-run' WHERE event_id='moved'",
+            [],
+        )
+        .unwrap();
+    {
+        let mut events = fake.events.borrow_mut();
+        let moved = &mut events[0];
+        moved.start = event("unused", NOW).start;
+        let private = &mut moved.extended_properties.private;
+        private.insert("autocal.run_id".into(), "old-run".into());
+        private.insert("autocal.claimant".into(), "test-machine".into());
+        private.insert("autocal.state".into(), "FAILED".into());
+        private.insert("autocal.result_run".into(), "old-run".into());
+        private.insert("user.key".into(), "preserved".into());
+    }
+    *fake.listed.borrow_mut() = fake.events.borrow().clone();
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    assert_eq!(phase(&ledger, &config, "moved"), "CANDIDATE");
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "moved"), "CLAIMED");
+    let events = fake.events.borrow();
+    let private = &events[0].extended_properties.private;
+    assert_eq!(
+        private.get("autocal.state").map(String::as_str),
+        Some("CLAIMED")
+    );
+    assert_eq!(
+        private.get("user.key").map(String::as_str),
+        Some("preserved")
+    );
+    assert!(private.get("autocal.result_run").is_none());
+    assert_ne!(
+        private.get("autocal.run_id").map(String::as_str),
+        Some("old-run")
+    );
+    assert_eq!(fake.patches.get(), 1);
+}
+
+#[tokio::test]
+async fn moved_event_with_foreign_markers_stays_blocked() {
+    let (_root, config, ledger) = fixture();
+    let fake = Fake::new(vec![event("foreign-moved", NOW - 60_000)]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    {
+        let mut events = fake.events.borrow_mut();
+        let moved = &mut events[0];
+        moved.start = event("unused", NOW).start;
+        moved
+            .extended_properties
+            .private
+            .insert("autocal.run_id".into(), "foreign-run".into());
+        moved
+            .extended_properties
+            .private
+            .insert("autocal.claimant".into(), "foreign-machine".into());
+        moved
+            .extended_properties
+            .private
+            .insert("autocal.state".into(), "CLAIMED".into());
+    }
+    *fake.listed.borrow_mut() = fake.events.borrow().clone();
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "foreign-moved"), "BLOCKED");
+    assert_eq!(fake.patches.get(), 0);
+}
+
+#[tokio::test]
+async fn moved_event_rearms_from_any_terminal_phase() {
+    for prior_phase in [
+        "MISSED",
+        "REJECTED",
+        "CANCELLED",
+        "BLOCKED",
+        "SUCCEEDED",
+        "UNVERIFIED",
+        "FAILED",
+        "FINISHED",
+        "NEEDS_REVIEW",
+    ] {
+        let (_root, config, ledger) = fixture();
+        let fake = Fake::new(vec![event("terminal-moved", NOW - 60_000)]);
+        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        ledger
+            .gate
+            .connection()
+            .execute(
+                "UPDATE event_instances SET phase=?1,reason='previous_terminal',
+               run_id='previous-run' WHERE event_id='terminal-moved'",
+                [prior_phase],
+            )
+            .unwrap();
+        fake.events.borrow_mut()[0].start = event("unused", NOW).start;
+        *fake.listed.borrow_mut() = fake.events.borrow().clone();
+        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        assert_eq!(
+            phase(&ledger, &config, "terminal-moved"),
+            "CANDIDATE",
+            "phase {prior_phase}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn source_acl_and_invalid_inputs_fail_closed_with_visible_records() {
     let (_root, config, ledger) = fixture();
     let mut events = vec![
