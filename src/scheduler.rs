@@ -17,7 +17,7 @@ struct Fixture {
 }
 
 pub(crate) enum Source {
-    Google(GoogleCalendar),
+    Google(Box<GoogleCalendar>),
     Fixture(PathBuf),
     Unavailable,
 }
@@ -38,7 +38,7 @@ impl Source {
     pub(crate) async fn connect(config: &Config, fixture: Option<&Path>) -> Result<Self> {
         match fixture {
             Some(path) => Ok(Self::Fixture(path.join("calendar.json"))),
-            None => Ok(Self::Google(GoogleCalendar::new(
+            None => Ok(Self::Google(Box::new(GoogleCalendar::new(
                 config.calendar_id.clone(),
                 config
                     .oauth
@@ -46,7 +46,7 @@ impl Source {
                     .ok_or("oauth_configuration_required")?
                     .access_token()
                     .await?,
-            )?)),
+            )?))),
         }
     }
 }
@@ -89,11 +89,12 @@ impl Calendar for Source {
         &self,
         event: &Event,
         properties: BTreeMap<String, String>,
+        description: &str,
     ) -> std::result::Result<(), PatchError> {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
-            Self::Google(client) => client.claim(event, properties).await,
-            Self::Fixture(path) => fixture_patch(path, event, None, properties),
+            Self::Google(client) => client.claim(event, properties, description).await,
+            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties),
         }
     }
     async fn result(
@@ -221,6 +222,14 @@ pub(crate) fn worker(
                 recover_completed(&ledger, &config, now)?;
                 let synthetic = fixture.as_ref().map(|p| p.join("telegram"));
                 crate::outbox::drain(&ledger.gate, &config, &source, now, synthetic.as_deref())
+                    .await?;
+                let progress_ms = config
+                    .service
+                    .as_ref()
+                    .ok_or("service_required")?
+                    .progress_seconds as i64
+                    * 1000;
+                crate::outbox::progress(&ledger.gate, &config, &source, now, progress_ms)
                     .await?;
                 Ok::<_, String>(())
             }

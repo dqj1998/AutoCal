@@ -204,7 +204,9 @@ pub(crate) fn recover_stopped(
     // Any reuse or surviving owned group is ambiguous and retains quarantine.
     // A zombie is already reaped-pending, not a survivor: the dead leaf is
     // collected by its own parent, and recovery does not signal it.
-    if known.keys().any(|pid| live.get(pid).is_some_and(|identity| !zombie(identity)))
+    if known
+        .keys()
+        .any(|pid| live.get(pid).is_some_and(|identity| !zombie(identity)))
         || live
             .values()
             .any(|identity| identity.group == pid && !zombie(identity))
@@ -285,6 +287,9 @@ impl Supervisor {
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         command.env("BSK_SCOPE", browser_scope(repository));
+        if let Ok(Some(slot)) = gate.browser_slot_for_repository(repository) {
+            command.env("BSK_BROWSER", slot);
+        }
         command
             .args([
                 "serve",
@@ -362,17 +367,18 @@ impl Supervisor {
         let mut live = snapshot()?;
         let main = self.pid();
         if let Some(known) = self.known.get(&main)
-            && live.get(&main).is_some_and(|current| {
-                current.start != known.start || current.group != known.group
-            })
+            && live
+                .get(&main)
+                .is_some_and(|current| current.start != known.start || current.group != known.group)
         {
             // The unreaped direct child reserves its PID, so a main identity
             // mismatch is either a rare inspection glitch or a genuine problem.
             // Confirm with a second snapshot before quarantining the generation.
             let confirm = snapshot()?;
-            if confirm.get(&main).is_some_and(|current| {
-                current.start == known.start && current.group == known.group
-            }) {
+            if confirm
+                .get(&main)
+                .is_some_and(|current| current.start == known.start && current.group == known.group)
+            {
                 live = confirm;
             }
         }
@@ -499,9 +505,8 @@ impl Supervisor {
                 .owned_groups()
                 .into_iter()
                 .filter(|group| {
-                    live.values().any(|identity| {
-                        identity.group == *group && !zombie(identity)
-                    })
+                    live.values()
+                        .any(|identity| identity.group == *group && !zombie(identity))
                 })
                 .collect();
             if active.is_empty() {
@@ -676,7 +681,8 @@ mod tests {
         let lock = exclusive_lock(&root.path().join("runtime")).unwrap();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).current_dir(&repository);
-        let owner = Supervisor::spawn(command, &repository, lock, Some("test".into()), &gate).unwrap();
+        let owner =
+            Supervisor::spawn(command, &repository, lock, Some("test".into()), &gate).unwrap();
         assert!(matches!(
             gate.acquire_run(&repository, "demo", "same-session", 1_000)
                 .unwrap(),
@@ -847,7 +853,7 @@ mod tests {
         let mut unrelated = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         assert!(owner.stop(&gate).is_err());
         assert!(
-            snapshot().unwrap().get(&pid).is_none(),
+            !snapshot().unwrap().contains_key(&pid),
             "a failed stop must not leave the captured child running or unreaped"
         );
         assert!(
@@ -904,7 +910,11 @@ mod tests {
     #[test]
     fn stop_signals_each_confirmed_owned_process_group() {
         let (_root, gate, mut owner) = fixture("exec sleep 60");
-        let mut separate = Command::new("/bin/sleep").arg("60").process_group(0).spawn().unwrap();
+        let mut separate = Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let identity = snapshot().unwrap()[&separate.id()].clone();
         owner.known.insert(
             separate.id(),

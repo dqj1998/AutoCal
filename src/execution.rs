@@ -61,9 +61,7 @@ async fn generation(app: &App, project: &Project) -> std::result::Result<String,
 /// Runs trusted local checks before an executor is allowed to start. A failed
 /// browser bridge or missing login is rejected here instead of becoming an
 /// unattended improvisation inside the session.
-fn run_preflight(
-    checks: &[crate::config::Preflight],
-) -> std::result::Result<Vec<Value>, String> {
+fn run_preflight(checks: &[crate::config::Preflight]) -> std::result::Result<Vec<Value>, String> {
     let mut results = Vec::new();
     for check in checks {
         let started = std::time::Instant::now();
@@ -72,8 +70,7 @@ fn run_preflight(
             .env_clear()
             .env(
                 "PATH",
-                std::env::var("PATH")
-                    .unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
             )
             .args(&check.args)
             .stdin(std::process::Stdio::null())
@@ -134,18 +131,47 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     {
         return Err(failed("disk_below_256_mib_new_execution_paused"));
     }
-    let candidate=with_gate(app,|gate|{
-        let busy:bool=gate.connection().query_row("SELECT EXISTS(SELECT 1 FROM repository_leases)",[],|r|r.get(0)).map_err(|_|storage_fault())?;
-        if busy { return Ok(None); }
-        gate.connection().query_row(
-            "SELECT e.run_id,e.event_id,e.snapshot FROM event_instances e
-             WHERE e.phase='CLAIMED' AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=e.run_id) ORDER BY e.rowid LIMIT 1",
-            [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
-            .optional().map_err(|_|storage_fault())
-    }).await?;
-    let Some((run, event_id, snapshot)) = candidate else {
-        return Ok(());
-    };
+    let candidates = with_gate(app, |gate| {
+        gate.connection()
+            .prepare(
+                "SELECT e.run_id,e.event_id,e.snapshot FROM event_instances e
+                 WHERE e.phase='CLAIMED' AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=e.run_id)
+                 ORDER BY e.rowid LIMIT 32",
+            )
+            .map_err(|_| storage_fault())?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| storage_fault())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| storage_fault())
+    })
+    .await?;
+    let mut first_error = None;
+    for (run, event_id, snapshot) in candidates {
+        if let Err(fault) = admit_candidate(app, config, run, event_id, snapshot).await
+            && first_error.is_none()
+        {
+            first_error = Some(fault);
+        }
+    }
+    match first_error {
+        Some(fault) => Err(fault),
+        None => Ok(()),
+    }
+}
+
+async fn admit_candidate(
+    app: &App,
+    config: &crate::config::Config,
+    run: String,
+    event_id: String,
+    snapshot: String,
+) -> std::result::Result<(), Fault> {
     let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
     let instruction: Instruction =
         serde_json::from_value(snapshot["instruction"].clone()).map_err(|_| storage_fault())?;
@@ -235,19 +261,27 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
         .and_then(|seconds| seconds.checked_mul(1000))
         .ok_or_else(storage_fault)?;
     let gen_id = generation(app, project).await?;
+    let browser_slots = if !config.browser_slots.is_empty() {
+        Some(config.browser_slots.clone())
+    } else {
+        None
+    };
     let admitted=with_gate(app,move|gate|{
-        if !matches!(gate.acquire_scheduled(&repository,&alias,&id,now_ms()?,budget_ms).map_err(|_|storage_fault())?,Admission::Acquired(_)) { return Ok(false); }
+        let slot=match gate.acquire_scheduled_with_browser(&repository,&alias,&id,now_ms()?,budget_ms,browser_slots.as_deref()).map_err(|_|storage_fault())?{
+            Admission::Acquired(_) => gate.browser_slot_for_run(&id).map_err(|_|storage_fault())?,
+            Admission::Busy(_) => return Ok(None),
+        };
         // A crash between acquisition and binding retains the lease; never re-admit the event.
         gate.bind_generation(&gen_id,&repository).map_err(|_|storage_fault())?;
         let tx=gate.connection().unchecked_transaction().map_err(|_|storage_fault())?;
         tx.execute("INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES(?1,?2,?2)",params![id,now_ms()?]).map_err(|_|storage_fault())?;
         tx.execute("UPDATE event_instances SET phase='PREPARING',reason='repository_lease_acquired' WHERE run_id=?1",[id]).map_err(|_|storage_fault())?;
         tx.commit().map_err(|_|storage_fault())?;
-        Ok(true)
+        Ok(Some(slot))
     }).await?;
-    if !admitted {
+    let Some(browser_slot) = admitted else {
         return Ok(());
-    }
+    };
     let mut preflight_evidence = Vec::new();
     if !settings.preflight.is_empty() {
         let checks = settings.preflight.clone();
@@ -342,6 +376,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     }
     let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
         "workspace":workspace.to_string_lossy(),
+        "browser_slot":browser_slot.clone(),
         "verification_version":settings.verification_version,
         "run_budget_seconds":settings.run_budget_seconds,
         "preflight":preflight_evidence,
@@ -509,6 +544,11 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
         run_directory.join("incoming").display()
     );
     text.push_str(&crate::attachments::prompt_fragment(&delivered));
+    if let Some(slot) = &browser_slot {
+        text.push_str(&format!(
+            "\n\nBrowserSkill browser selector for this run: `{slot}`. Pass `--browser \"{slot}\"` to `bsk open` or export BSK_BROWSER=\"{slot}\" before bsk or browser scripts; never use another browser profile."
+        ));
+    }
     if let Some(publish) = &settings.publish {
         text.push_str(&format!(
             "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish, and list every published URL otherwise. AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
@@ -588,6 +628,7 @@ fn bsk_binary() -> Option<std::path::PathBuf> {
 fn bsk_command(
     bsk: &std::path::Path,
     scope: &str,
+    browser: Option<&str>,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> std::result::Result<(i32, String, String), &'static str> {
@@ -599,8 +640,22 @@ fn bsk_command(
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
         )
         .arg("--scope")
-        .arg(scope)
-        .args(args)
+        .arg(scope);
+    if let Some(browser) = browser {
+        command.env("BSK_BROWSER", browser);
+        if args.first() == Some(&"open") {
+            command
+                .arg("open")
+                .arg("--browser")
+                .arg(browser)
+                .args(&args[1..]);
+        } else {
+            command.args(args);
+        }
+    } else {
+        command.args(args);
+    }
+    command
         .env("BSK_SCOPE", scope)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -610,9 +665,7 @@ fn bsk_command(
             command.env(key, value);
         }
     }
-    let child = command
-        .spawn()
-        .map_err(|_| "publish_browser_unavailable")?;
+    let child = command.spawn().map_err(|_| "publish_browser_unavailable")?;
     let pid = child.id();
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog = finished.clone();
@@ -635,7 +688,7 @@ fn bsk_command(
     ))
 }
 
-fn close_browser_scope(repository: &std::path::Path) {
+fn close_browser_scope(repository: &std::path::Path, browser: Option<&str>) {
     let Some(bsk) = bsk_binary() else {
         return;
     };
@@ -653,6 +706,9 @@ fn close_browser_scope(repository: &std::path::Path) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if let Some(browser) = browser {
+        command.env("BSK_BROWSER", browser);
+    }
     for key in ["HOME", "BSK_HOME"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -688,7 +744,7 @@ async fn stop_with_result(
         )
         .await;
     }
-    close_browser_scope(&project.directory);
+    close_browser_scope(&project.directory, evidence["browser_slot"].as_str());
     evidence["pending_result"]["stop_verified"] = json!(true);
     finish(app, run, evidence["pending_result"].clone()).await
 }
@@ -725,23 +781,33 @@ fn document_status(value: &Value, final_url: &str) -> Option<u16> {
         if document_key(url) != wanted {
             return None;
         }
-        entry["status"].as_u64().and_then(|status| u16::try_from(status).ok())
+        entry["status"]
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
     })
 }
 
 fn browser_page(
     bsk: &std::path::Path,
     scope: &str,
+    browser: Option<&str>,
     url: &str,
 ) -> std::result::Result<BrowserPage, (&'static str, String)> {
     // The publishing turn may leave a bound session behind. bsk requires a
     // fresh strict observation before reusing a tab, so close the run's scope
     // and start the confirmation as a new first action in the same browser.
-    let _ = bsk_command(bsk, scope, &["close", "--json"], std::time::Duration::from_secs(15));
+    let _ = bsk_command(
+        bsk,
+        scope,
+        browser,
+        &["close", "--json"],
+        std::time::Duration::from_secs(15),
+    );
     let started = std::time::Instant::now();
     let (exit, stdout, stderr) = bsk_command(
         bsk,
         scope,
+        browser,
         &[
             "open",
             url,
@@ -774,6 +840,7 @@ fn browser_page(
     let status = bsk_command(
         bsk,
         scope,
+        browser,
         &[
             "network",
             "--json",
@@ -831,6 +898,7 @@ pub(crate) async fn review_publish(
     workspace: &std::path::Path,
     publish: &crate::config::Publish,
     scope: &str,
+    browser: Option<&str>,
     run: &str,
 ) -> (Value, Option<&'static str>) {
     let path = publish.result_path(workspace, run);
@@ -894,11 +962,12 @@ pub(crate) async fn review_publish(
         }
         let bsk = bsk.clone();
         let scope = scope.to_owned();
+        let browser = browser.map(str::to_owned);
         let url = url.to_owned();
         let page_contains = publish.page_contains.clone();
         let expected_status = publish.expected_status;
         let checked = tokio::task::spawn_blocking(move || {
-            let page = browser_page(&bsk, &scope, &url)?;
+            let page = browser_page(&bsk, &scope, browser.as_deref(), &url)?;
             let url_ok = document_key(&page.final_url) == document_key(&url);
             let content_ok = page_contains.iter().all(|text| page.text.contains(text));
             let status_ok = page.status.is_none_or(|status| status == expected_status);
@@ -939,10 +1008,12 @@ pub(crate) async fn review_publish(
     }
     if let Some(bsk) = bsk_binary() {
         let scope = scope.to_owned();
+        let browser = browser.map(str::to_owned);
         let _ = tokio::task::spawn_blocking(move || {
             bsk_command(
                 &bsk,
                 &scope,
+                browser.as_deref(),
                 &["close", "--json"],
                 std::time::Duration::from_secs(15),
             )
@@ -989,10 +1060,12 @@ async fn verify_publish(
     publish: &crate::config::Publish,
     evidence: &mut Value,
 ) -> std::result::Result<(), Fault> {
+    let browser = evidence["browser_slot"].as_str().map(str::to_owned);
     let (publish_evidence, reason) = review_publish(
         workspace,
         publish,
         &supervisor::browser_scope(&project.directory),
+        browser.as_deref(),
         &run.run_id,
     )
     .await;
@@ -1326,7 +1399,7 @@ pub(super) async fn terminal_idle(
     Ok(newest_terminal(array(&idles)?, since).cloned())
 }
 
-fn newest_terminal<'a>(messages: &'a [Value], since_ms: i64) -> Option<&'a Value> {
+fn newest_terminal(messages: &[Value], since_ms: i64) -> Option<&Value> {
     messages
         .iter()
         .find(|message| terminal_idle_at(message, since_ms))
@@ -1476,7 +1549,10 @@ mod tests {
             {"kind":"response","resource_type":"Script","url":"https://x.test/posts/1","status":200},
             {"kind":"response","resource_type":"Document","url":"https://x.test/posts/1?ref=feed","status":200}
         ]});
-        assert_eq!(document_status(&entries, "https://x.test/posts/1/"), Some(200));
+        assert_eq!(
+            document_status(&entries, "https://x.test/posts/1/"),
+            Some(200)
+        );
         assert_eq!(document_status(&entries, "https://x.test/posts/2"), None);
     }
 
@@ -1569,7 +1645,8 @@ mod tests {
             br#"{"finished":true,"published":[],"drafts":[]}"#,
         )
         .unwrap();
-        let (evidence, reason) = review_publish(root.path(), &publish, "test-scope", run).await;
+        let (evidence, reason) =
+            review_publish(root.path(), &publish, "test-scope", None, run).await;
         assert_eq!(reason, None);
         assert_eq!(evidence["finished"], true);
         assert_eq!(evidence["checks"], json!([]));

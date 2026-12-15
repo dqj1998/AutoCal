@@ -166,10 +166,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let settings=config.projects.get(&project).ok_or("accepted_project_unknown")?;
             let publish=settings.publish.as_ref().ok_or("project_has_no_publish_contract")?;
             let workspace=run_evidence["workspace"].as_str().ok_or("run_workspace_missing")?;
+            let browser=run_evidence["browser_slot"].as_str().map(str::to_owned);
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"verification_runtime_failed")?;
             let scope=crate::supervisor::browser_scope(&settings.directory);
             let (publish_evidence,verify_reason)=runtime.block_on(async{
-                crate::coordinator::execution::review_publish(Path::new(workspace),publish,&scope,id).await
+                crate::coordinator::execution::review_publish(Path::new(workspace),publish,&scope,browser.as_deref(),id).await
             });
             if let Some(reason)=verify_reason {return Err(format!("publish_verification_failed:{reason}"));}
             let verified=publish_evidence["checks"].as_array().is_some_and(|checks|{
@@ -414,10 +415,7 @@ fn cleanup(config: &Config, ledger: &Ledger) -> Result<()> {
 }
 
 pub(crate) fn log(config: &Config, event: &str) {
-    write_log(
-        config,
-        json!({"at_ms":time().ok(),"event":event}),
-    );
+    write_log(config, json!({"at_ms":time().ok(),"event":event}));
 }
 
 pub(crate) fn log_detail(config: &Config, event: &str, detail: &str) {

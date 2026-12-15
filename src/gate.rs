@@ -116,6 +116,11 @@ impl Gate {
                 token TEXT UNIQUE NOT NULL,
                 acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS browser_leases (
+                slot TEXT PRIMARY KEY NOT NULL,
+                run_id TEXT UNIQUE NOT NULL,
+                acquired_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS coordinator_runs (
                 run_id TEXT PRIMARY KEY NOT NULL,
                 repository TEXT UNIQUE NOT NULL,
@@ -189,19 +194,45 @@ impl Gate {
         )
     }
 
-    pub(crate) fn acquire_scheduled(
+    pub(crate) fn acquire_scheduled_with_browser(
         &self,
         repository: &Path,
         project: &str,
         run_id: &str,
         now: i64,
         budget_ms: i64,
+        browser_slots: Option<&[String]>,
     ) -> Result<Admission> {
-        self.acquire_inner(
+        self.acquire_inner_with_browser(
             repository,
             &format!("scheduled:{run_id}"),
             Some((project, "", now, Some(run_id), budget_ms)),
+            browser_slots,
         )
+    }
+
+    pub(crate) fn browser_slot_for_run(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT slot FROM browser_leases WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn browser_slot_for_repository(&self, repository: &Path) -> Result<Option<String>> {
+        let key = Self::repository_key(repository)?;
+        Ok(self
+            .0
+            .query_row(
+                "SELECT b.slot FROM browser_leases b JOIN coordinator_runs c ON c.run_id = b.run_id
+                 WHERE c.repository = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     fn acquire_inner(
@@ -209,6 +240,16 @@ impl Gate {
         repository: &Path,
         owner: &str,
         run: Option<(&str, &str, i64, Option<&str>, i64)>,
+    ) -> Result<Admission> {
+        self.acquire_inner_with_browser(repository, owner, run, None)
+    }
+
+    fn acquire_inner_with_browser(
+        &self,
+        repository: &Path,
+        owner: &str,
+        run: Option<(&str, &str, i64, Option<&str>, i64)>,
+        browser_slots: Option<&[String]>,
     ) -> Result<Admission> {
         if owner.trim().is_empty() {
             return Err("lease owner must not be empty".into());
@@ -225,6 +266,29 @@ impl Gate {
             transaction.commit()?;
             return Err("wall clock regressed; new execution is blocked pending review".into());
         }
+        let selected_slot = if let Some(slots) = browser_slots {
+            let mut free = None;
+            for slot in slots {
+                let used: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM browser_leases WHERE slot = ?1)",
+                    [slot],
+                    |row| row.get(0),
+                )?;
+                if !used {
+                    free = Some(slot.clone());
+                    break;
+                }
+            }
+            match free {
+                Some(slot) => Some(slot),
+                None => {
+                    transaction.commit()?;
+                    return Ok(Admission::Busy("browser_slots_busy".into()));
+                }
+            }
+        } else {
+            None
+        };
         let token: String =
             transaction.query_row("SELECT lower(hex(randomblob(32)))", [], |row| row.get(0))?;
         let inserted = transaction.execute(
@@ -242,6 +306,17 @@ impl Gate {
                              'DISPATCHING', 'delivery_may_have_started')",
                     params![key, project, session, now, deadline, run_id],
                 )?;
+                if let Some(slot) = selected_slot {
+                    let actual: String = transaction.query_row(
+                        "SELECT run_id FROM coordinator_runs WHERE repository = ?1",
+                        [key],
+                        |row| row.get(0),
+                    )?;
+                    transaction.execute(
+                        "INSERT INTO browser_leases(slot,run_id,acquired_ms) VALUES(?1,?2,?3)",
+                        params![slot, actual, now],
+                    )?;
+                }
             }
             transaction.commit()?;
             return Ok(Admission::Acquired(Lease {
@@ -563,6 +638,7 @@ impl Gate {
             if archived != 1 {
                 return Err("run archive mismatch; release rolled back".into());
             }
+            transaction.execute("DELETE FROM browser_leases WHERE run_id = ?1", [run])?;
             transaction.execute(
                 "DELETE FROM coordinator_runs WHERE repository = ?1 AND run_id = ?2",
                 params![repository, run],
@@ -1049,6 +1125,77 @@ mod tests {
         let alias = temporary.path().join("alias");
         symlink(&state, &alias).unwrap();
         assert!(Gate::open(&alias).is_err());
+    }
+
+    #[test]
+    fn different_repositories_admit_in_parallel_but_browser_slots_are_bounded() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repos: Vec<PathBuf> = (0..3)
+            .map(|index| {
+                let repo = temporary.path().join(format!("repository-{index}"));
+                fs::create_dir_all(repo.join(".git")).unwrap();
+                repo.canonicalize().unwrap()
+            })
+            .collect();
+        let gate = Gate::open(&temporary.path().join("state")).unwrap();
+        let slots = vec!["profile-1".to_owned(), "profile-2".to_owned()];
+        assert!(matches!(
+            gate.acquire_scheduled_with_browser(
+                &repos[0],
+                "one",
+                "run-one",
+                1000,
+                900_000,
+                Some(&slots)
+            )
+            .unwrap(),
+            Admission::Acquired(_)
+        ));
+        assert_eq!(
+            gate.browser_slot_for_run("run-one").unwrap().as_deref(),
+            Some("profile-1")
+        );
+        assert!(matches!(
+            gate.acquire_scheduled_with_browser(
+                &repos[0],
+                "one",
+                "run-same-repo",
+                1000,
+                900_000,
+                Some(&slots)
+            )
+            .unwrap(),
+            Admission::Busy(_)
+        ));
+        assert!(matches!(
+            gate.acquire_scheduled_with_browser(
+                &repos[1],
+                "two",
+                "run-two",
+                1000,
+                900_000,
+                Some(&slots)
+            )
+            .unwrap(),
+            Admission::Acquired(_)
+        ));
+        assert_eq!(
+            gate.browser_slot_for_run("run-two").unwrap().as_deref(),
+            Some("profile-2")
+        );
+        assert!(matches!(
+            gate.acquire_scheduled_with_browser(
+                &repos[2],
+                "three",
+                "run-three",
+                1000,
+                900_000,
+                Some(&slots)
+            )
+            .unwrap(),
+            Admission::Busy(holder) if holder == "browser_slots_busy"
+        ));
+        assert_eq!(gate.inspect(&repos[2]).unwrap()["blocked"], false);
     }
 
     #[test]

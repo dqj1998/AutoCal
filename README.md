@@ -156,6 +156,44 @@ leftover drafts is `UNVERIFIED`; only browser-confirmed URLs with no reported
 drafts become `SUCCEEDED`. This profile does not replace per-site review of
 irreversible public actions.
 
+### Live Calendar status, parallel repositories and browser profiles
+
+AutoCal writes a compact AutoCal report block into the Calendar event
+description as soon as a claim is verified (`AutoCal CLAIMED`, task, run,
+project and a short status). While a run is active, the scheduler refreshes the
+same block every `service.progress_seconds` (default 60) or when the phase
+changes, through `PREPARING`, `DISPATCHING`, `EXECUTING`, `VERIFYING` and
+`STOPPING`. The terminal delivery replaces the block with the final status
+summary. Every write preserves user text outside the block and caps the whole
+description at Google Calendar's 8192-character limit by truncating only the
+AutoCal block. `autocal.state` stays `CLAIMED` during execution; live progress
+uses `autocal.progress` so existing ownership checks remain unchanged.
+
+Different repositories now execute concurrently: admission only takes the
+per-repository lease, and the coordinator reconciles projects independently.
+Two aliases pointing at one repository still share the same lease and remain
+serialized. Browser publishing runs can also be capped to a fixed set of
+logged-in Chrome profiles:
+
+```json
+{
+  "browser_slots": ["AutoCal 1", "AutoCal 2", "AutoCal 3"],
+  "service": { "progress_seconds": 30 }
+}
+```
+
+When `browser_slots` is non-empty, each scheduled run reserves one free slot
+for its lifetime; a fourth run waits as `CLAIMED` until a slot is released, so
+at most three browser-using tasks run at once while still using different
+repositories. Each run receives its slot selector in the prompt; AutoCal also
+exports it as `BSK_BROWSER` when the supervisor launches after slot reservation
+and passes it to `bsk open --browser` during independent publish verification.
+Prepare two additional profiles with
+`scripts/prepare-browser-profiles.py` (dry-run by default, `--execute` after
+quitting Chrome), then set each profile's BrowserSkill **Browser name** to the
+configured slot string and keep that profile open and connected. BrowserSkill
+rejects an unqualified session when multiple browsers are connected.
+
 The deployment uses the approved OpenRouter model. Each generic project currently
 has only a `git diff --check HEAD` check and **empty task coverage**: successful
 execution remains `UNVERIFIED`, not `SUCCEEDED`, until meaningful project-specific

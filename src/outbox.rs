@@ -22,7 +22,9 @@ pub(crate) fn initialize(gate: &Gate) -> Result<()> {
           old_run TEXT NOT NULL, calendar_id TEXT NOT NULL, event_id TEXT NOT NULL,
           PRIMARY KEY(calendar_id,event_id));
          CREATE TABLE IF NOT EXISTS known_sessions (
-          session TEXT PRIMARY KEY, repository TEXT NOT NULL, run_id TEXT NOT NULL);"
+          session TEXT PRIMARY KEY, repository TEXT NOT NULL, run_id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS calendar_progress (
+          run_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL, phase TEXT NOT NULL, reason TEXT NOT NULL);"
     ).map_err(|_| "outbox_schema_failed")?;
     Ok(())
 }
@@ -128,7 +130,13 @@ pub(crate) fn summary(result: &Value) -> String {
                 .filter(|text| !text.trim().is_empty())
                 .or_else(|| check["stdout"].as_str())
                 .unwrap_or("");
-            let first = detail.lines().next().unwrap_or("").chars().take(200).collect::<String>();
+            let first = detail
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect::<String>();
             format!(
                 "\nPreflight: {} exit {}: {}",
                 check["program"].as_str().unwrap_or("unavailable"),
@@ -204,6 +212,12 @@ pub(crate) fn finish(
             ],
         )
         .map_err(|_| "result_phase_failed")?;
+    transaction
+        .execute("DELETE FROM browser_leases WHERE run_id=?1", [run])
+        .map_err(|_| "browser_slot_release_failed")?;
+    transaction
+        .execute("DELETE FROM calendar_progress WHERE run_id=?1", [run])
+        .map_err(|_| "progress_cleanup_failed")?;
     let calendar_phase = if snapshot.is_some() {
         "PENDING"
     } else {
@@ -236,21 +250,199 @@ pub(crate) fn finish(
         .map_err(|_| "result_commit_failed".into())
 }
 
+pub(crate) const DESCRIPTION_LIMIT: usize = 8192;
+const REPORT_START: &str = "<!-- AutoCal:begin -->";
+const REPORT_END: &str = "<!-- AutoCal:end -->";
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn truncate_utf16(text: &str, limit: usize) -> String {
+    let mut used = 0;
+    let mut result = String::new();
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > limit {
+            break;
+        }
+        result.push(ch);
+        used += width;
+    }
+    result
+}
+
+pub(crate) fn claim_report(task: &str, run: &str, project: &str) -> String {
+    format!(
+        "AutoCal CLAIMED\nTask: {task}\nRun: {run}\nProject: {project}\nStatus: claimed; waiting to start."
+    )
+}
+
+pub(crate) fn progress_report(
+    phase: &str,
+    task: &str,
+    run: &str,
+    project: &str,
+    elapsed_ms: i64,
+    updated_ms: i64,
+) -> String {
+    let status = match phase {
+        "CLAIMED" => "claimed; waiting for an execution slot",
+        "PREPARING" => "preparing workspace, session and attachments",
+        "DISPATCHING" => "dispatching task to the executor",
+        "EXECUTING" => "task is executing",
+        "VERIFYING" => "executing task finished; verifying results",
+        "STOPPING" => "stopping task and verifying cleanup",
+        _ => "in progress",
+    };
+    let seconds = elapsed_ms.max(0) / 1000;
+    let (minutes, seconds) = (seconds / 60, seconds % 60);
+    let updated = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(updated_ms)
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| updated_ms.to_string());
+    format!(
+        "AutoCal {phase}\nTask: {task}\nRun: {run}\nProject: {project}\nStatus: {status}\nElapsed: {minutes}m {seconds}s\nUpdated: {updated}"
+    )
+}
+
 pub(crate) fn merge_description(description: &str, report: &str) -> Result<String> {
-    const START: &str = "<!-- AutoCal:begin -->";
-    const END: &str = "<!-- AutoCal:end -->";
-    let block = format!("{START}\n{report}\n{END}");
-    if let Some((before, rest)) = description.split_once(START) {
-        let (_, after) = rest.split_once(END).ok_or("malformed_result_section")?;
-        if rest.contains(START) || after.contains(END) || after.contains(START) {
+    let (before, after) = if let Some((before, rest)) = description.split_once(REPORT_START) {
+        let (_, after) = rest
+            .split_once(REPORT_END)
+            .ok_or("malformed_result_section")?;
+        if rest.contains(REPORT_START) || after.contains(REPORT_END) || after.contains(REPORT_START)
+        {
             return Err("ambiguous_result_section".into());
         }
-        Ok(format!("{before}{block}{after}"))
-    } else if description.contains(END) {
-        Err("malformed_result_section".into())
+        (before.to_owned(), after.to_owned())
+    } else if description.contains(REPORT_END) {
+        return Err("malformed_result_section".into());
     } else {
-        Ok(format!("{description}\n\n{block}"))
+        (format!("{description}\n\n"), String::new())
+    };
+    let user_len = utf16_len(&before) + utf16_len(&after);
+    let envelope = utf16_len(REPORT_START) + utf16_len(REPORT_END) + 2; // newline after begin and before end
+    if user_len + envelope > DESCRIPTION_LIMIT {
+        return Err("description_limit_no_room_for_status".into());
     }
+    let budget = DESCRIPTION_LIMIT - user_len - envelope;
+    let report = if utf16_len(report) > budget {
+        truncate_utf16(report, budget)
+    } else {
+        report.to_owned()
+    };
+    Ok(format!(
+        "{before}{REPORT_START}\n{report}\n{REPORT_END}{after}"
+    ))
+}
+
+struct ProgressRow {
+    run: String,
+    event: String,
+    event_json: String,
+    snapshot: String,
+    phase: String,
+    reason: String,
+    created_ms: Option<i64>,
+}
+
+/// Periodically publish a short, bounded live status into each active event's
+/// fixed AutoCal report block. Progress never changes `autocal.state`: that
+/// property remains CLAIMED until the terminal result delivery. Updates are
+/// throttled per run and skipped on phase/reason changes only when the interval
+/// elapsed or the state changed.
+pub(crate) async fn progress(
+    gate: &Gate,
+    config: &Config,
+    calendar: &impl Calendar,
+    now: i64,
+    interval_ms: i64,
+) -> Result<()> {
+    let rows = gate
+        .connection()
+        .prepare(
+            "SELECT e.run_id,e.event_id,e.event_json,e.snapshot,e.phase,e.reason,s.created_ms
+             FROM event_instances e LEFT JOIN scheduled_runs s ON s.run_id=e.run_id
+             WHERE e.run_id IS NOT NULL AND e.snapshot IS NOT NULL AND s.result IS NULL
+               AND e.phase IN ('CLAIMED','PREPARING','DISPATCHING','EXECUTING','VERIFYING','STOPPING')
+             ORDER BY e.rowid LIMIT 32",
+        )
+        .map_err(|_| "progress_query_failed")?
+        .query_map([], |row| {
+            Ok(ProgressRow {
+                run: row.get(0)?,
+                event: row.get(1)?,
+                event_json: row.get(2)?,
+                snapshot: row.get(3)?,
+                phase: row.get(4)?,
+                reason: row.get(5)?,
+                created_ms: row.get(6)?,
+            })
+        })
+        .map_err(|_| "progress_query_failed")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| "progress_query_failed")?;
+    for row in rows {
+        let previous: Option<(i64, String, String)> = gate
+            .connection()
+            .query_row(
+                "SELECT last_ms,phase,reason FROM calendar_progress WHERE run_id=?1",
+                [&row.run],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| "progress_state_failed")?;
+        let same = previous
+            .as_ref()
+            .is_some_and(|(_, phase, reason)| phase == &row.phase && reason == &row.reason);
+        if let Some((last, _, _)) = &previous
+            && now.saturating_sub(*last) < interval_ms
+            && same
+        {
+            continue;
+        }
+        let snapshot: Value = match serde_json::from_str(&row.snapshot) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let project = snapshot["instruction"]["project"]
+            .as_str()
+            .unwrap_or("unavailable");
+        let task = task_name(&row.event_json);
+        let elapsed = now.saturating_sub(
+            snapshot["instruction"]["start_ms"]
+                .as_i64()
+                .or(row.created_ms)
+                .unwrap_or(now),
+        );
+        let report = progress_report(&row.phase, &task, &row.run, project, elapsed, now);
+        let Ok(event) = calendar.get(&row.event).await else {
+            continue;
+        };
+        let props = &event.extended_properties.private;
+        if props.get("autocal.run_id") != Some(&row.run)
+            || props.get("autocal.claimant") != Some(&config.claimant)
+            || props.get("autocal.state").map(String::as_str) != Some("CLAIMED")
+            || props.get("autocal.result_run").is_some()
+        {
+            continue;
+        }
+        let Ok(description) = merge_description(&event.description, &report) else {
+            continue;
+        };
+        let mut properties = props.clone();
+        properties.insert("autocal.progress".into(), row.phase.clone());
+        properties.insert("autocal.progress_ms".into(), now.to_string());
+        let _ = calendar.result(&event, &description, properties).await;
+        gate.connection()
+            .execute(
+                "INSERT INTO calendar_progress(run_id,last_ms,phase,reason) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(run_id) DO UPDATE SET last_ms=excluded.last_ms,phase=excluded.phase,reason=excluded.reason",
+                params![row.run, now, row.phase, row.reason],
+            )
+            .map_err(|_| "progress_state_failed")?;
+    }
+    Ok(())
 }
 
 struct Delivery {
@@ -604,6 +796,8 @@ async fn calendar_delivery(
     let mut properties = props.clone();
     properties.insert("autocal.result_run".into(), item.run.clone());
     properties.insert("autocal.state".into(), status.into());
+    properties.remove("autocal.progress");
+    properties.remove("autocal.progress_ms");
     gate.connection().execute("UPDATE delivery_outbox SET phase='SENDING',attempts=attempts+1 WHERE run_id=?1 AND channel='calendar' AND part=?2",
         params![item.run,item.part]).map_err(|_|"calendar_delivery_intent_failed")?;
     match calendar.result(&event, &description, properties).await {
@@ -652,6 +846,7 @@ mod tests {
             &self,
             _: &crate::calendar::Event,
             _: std::collections::BTreeMap<String, String>,
+            _: &str,
         ) -> std::result::Result<(), PatchError> {
             Err(PatchError::Rejected(501))
         }
@@ -720,6 +915,7 @@ mod tests {
             state_directory: root.path().join("state"),
             allowed_writers: vec![],
             projects: std::collections::BTreeMap::new(),
+            browser_slots: vec![],
             direct: None,
             oauth: None,
             acceptance_window: None,
@@ -733,6 +929,7 @@ mod tests {
                     recipient: "42".into(),
                 }),
                 scan_seconds: 60,
+                progress_seconds: 60,
                 retention_days: 30,
             }),
         };
@@ -896,7 +1093,42 @@ mod tests {
         assert_eq!(parts(&[document])[0]["method"], "sendDocument");
     }
     #[test]
-    fn calendar_report_merge_preserves_both_user_sections() {
+    fn merges_progress_then_final_within_google_calendar_limit() {
+        let user = format!("Keep this instruction.\n{}", "x".repeat(7000));
+        let claimed = merge_description(&user, &claim_report("A task", "run-1", "demo")).unwrap();
+        assert!(claimed.starts_with(&user));
+        assert!(claimed.contains("AutoCal CLAIMED"));
+        assert!(claimed.encode_utf16().count() <= DESCRIPTION_LIMIT);
+        let live = merge_description(
+            &claimed,
+            &progress_report(
+                "EXECUTING",
+                "A task",
+                "run-1",
+                "demo",
+                65_000,
+                1_800_000_000_000,
+            ),
+        )
+        .unwrap();
+        assert!(live.starts_with(&user));
+        assert!(live.contains("AutoCal EXECUTING"));
+        assert!(!live.contains("AutoCal CLAIMED"));
+        assert!(live.encode_utf16().count() <= DESCRIPTION_LIMIT);
+        let long_summary = format!(
+            "AutoCal SUCCEEDED\nTask: A task\nRun: run-1\nProject: demo\nReason: verified\n{}",
+            "z".repeat(4000)
+        );
+        let finished = merge_description(&live, &long_summary).unwrap();
+        assert!(finished.starts_with(&user));
+        assert!(finished.contains("AutoCal SUCCEEDED"));
+        assert!(finished.encode_utf16().count() <= DESCRIPTION_LIMIT);
+        assert!(finished.contains("<!-- AutoCal:end -->"));
+        assert!(merge_description(&"y".repeat(DESCRIPTION_LIMIT), "x").is_err());
+    }
+
+    #[test]
+    fn calendar_report_merge_preserves_both_user_sections_after_progress() {
         let description = "user edit\n<!-- AutoCal:begin -->old<!-- AutoCal:end -->\nnew user edit";
         assert_eq!(
             merge_description(description, "new").unwrap(),

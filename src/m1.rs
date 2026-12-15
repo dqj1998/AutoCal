@@ -41,6 +41,7 @@ impl Calendar for LocalCalendar {
         &self,
         event: &Event,
         properties: BTreeMap<String, String>,
+        description: &str,
     ) -> Result<(), PatchError> {
         let mut fixture = self.0.borrow_mut();
         let current = fixture
@@ -51,6 +52,7 @@ impl Calendar for LocalCalendar {
         if current.etag != event.etag {
             return Err(PatchError::Conflict);
         }
+        current.description = description.into();
         current.extended_properties.private = properties;
         current.etag.push_str("-claimed");
         Ok(())
