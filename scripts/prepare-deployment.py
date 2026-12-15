@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import urllib.error
@@ -138,24 +139,40 @@ def main():
     if delivered.get("chat", {}).get("id") != recipient or delivered.get("chat", {}).get("type") != "private":
         raise PreparationError("notification recipient mismatch")
     google = json.loads(private_read(args.google_config))
-    auth = json.loads((home / ".local/share/opencode/auth.json").read_text()).get("openrouter")
     installed = json.loads((home / ".config/opencode/opencode.json").read_text())
-    provider = installed.get("provider", {}).get("openrouter", {})
-    if not auth or auth.get("type") != "api" or not auth.get("key"):
-        raise PreparationError("selected OpenRouter API credential unavailable")
-    if provider.get("npm", "@openrouter/ai-sdk-provider") != "@openrouter/ai-sdk-provider" or provider.get(
-        "options", {}
-    ).get("baseURL", "https://openrouter.ai/api/v1") != "https://openrouter.ai/api/v1":
+    provider = installed.get("provider", {}).get("deepseek", {})
+    if provider.get("options", {}).get("baseURL", "https://api.deepseek.com") not in (
+        "https://api.deepseek.com", "https://api.deepseek.com/v1"
+    ):
         raise PreparationError("custom provider transport requires review")
+    deepseek_key = None
+    credentials_db = home / ".local/share/opencode/opencode.db"
+    if credentials_db.is_file():
+        with sqlite3.connect("file:" + str(credentials_db) + "?mode=ro", uri=True) as credentials:
+            row = credentials.execute(
+                "select value from credential where integration_id='deepseek' and active=1 limit 1"
+            ).fetchone()
+        if row:
+            try:
+                deepseek_key = json.loads(row[0]).get("key")
+            except (TypeError, ValueError):
+                deepseek_key = None
+    if not deepseek_key:
+        legacy = json.loads((home / ".local/share/opencode/auth.json").read_text()).get("deepseek")
+        if legacy and legacy.get("type") == "api":
+            deepseek_key = legacy.get("key")
+    if not deepseek_key:
+        raise PreparationError("selected DeepSeek API credential unavailable")
     repositories = inventory(root)
     private_directory(destination)
     for name in ("repos", "runtimes", "state", "bot-state", "logs"):
         private_directory(destination / name)
-    durable(destination / "preparation-intent.json", {"repositories": repositories, "model": "openrouter/deepseek/deepseek-v4.1-flash-1017"})
+    durable(destination / "preparation-intent.json", {"repositories": repositories, "model": "deepseek/deepseek-flash"})
     with (destination / "bot-token").open("x") as file:
         file.write(token + "\n")
     projects = {}
-    model_id = "deepseek/deepseek-v4.1-flash-1017"
+    model_provider = "deepseek"
+    model_id = "deepseek-flash"
     for index, item in enumerate(repositories):
         if shutil.disk_usage(destination).free < 4 * 1024**3:
             raise PreparationError("less than 4 GiB free; preparation stopped without loading services")
@@ -171,10 +188,10 @@ def main():
         private_directory(runtime / "config")
         private_directory(runtime / "config/opencode")
         durable(runtime / "config/opencode/opencode.json", {
-            "model": "openrouter/" + model_id, "small_model": "openrouter/" + model_id,
-            "enabled_providers": ["openrouter"],
-            "provider": {"openrouter": {"options": {"apiKey": auth["key"]},
-                                      "models": {model_id: {"name": model_id, "limit": {"context": 1048576, "output": 8192}}}}},
+            "model": model_provider + "/" + model_id, "small_model": model_provider + "/" + model_id,
+            "enabled_providers": [model_provider],
+            "provider": {model_provider: {"options": {"apiKey": deepseek_key},
+                                      "models": {model_id: {"name": "deepseek-v4.1-flash-1214", "limit": {"context": 1048576, "output": 393216}}}}},
             "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
         })
         port = 49100 + index
@@ -187,7 +204,7 @@ def main():
                 "-c", "core.fsmonitor=false", "diff", "--check", "--no-ext-diff", "--no-textconv", "HEAD"],
                 "directory": str(clone), "expected_exit": 0, "artifacts": []}],
             "executor": {"url": "http://127.0.0.1:" + str(port), "password": secrets.token_hex(32),
-                "model": {"providerID": "openrouter", "id": model_id},
+                "model": {"providerID": model_provider, "id": model_id},
                 "permissions": [{"action": "*", "resource": "*", "effect": "deny"},
                                 {"action": "*", "resource": "*", "effect": "allow"}],
                 "supervisor": {"executable": str(args.opencode), "runtime_directory": str(runtime), "mcp_servers": []}},

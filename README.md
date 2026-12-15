@@ -854,8 +854,10 @@ exclusive process lock:
   times and all-day events are rejected. Cancellation, invalid source/alias,
   overdue events and foreign claims have persisted reasons. `(calendar_id,id)`
   identifies each recurring instance; re-scans cannot reset terminal/unknown
-  state, except that a `MISSED` event moved to a new start time is re-armed as a
-  fresh candidate while the old failed run stays in the ledger.
+  state, except that a terminal event moved by the user to a new start time is
+  re-armed as a fresh candidate while the old run stays in the ledger. On the
+  next claim, stale AutoCal-owned terminal markers are replaced; foreign markers
+  still block, and edits without a start-time change never revive a terminal run.
 * Before claims, the client reads the complete calendar ACL: every writer/owner
   must be an explicitly configured individual user. Broad/default/domain/group
   writers fail closed. Event policy additionally requires a self-organized
