@@ -169,9 +169,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"verification_runtime_failed")?;
             let scope=crate::supervisor::browser_scope(&settings.directory);
             let (publish_evidence,verify_reason)=runtime.block_on(async{
-                crate::coordinator::execution::review_publish(Path::new(workspace),publish,&scope).await
+                crate::coordinator::execution::review_publish(Path::new(workspace),publish,&scope,id).await
             });
             if let Some(reason)=verify_reason {return Err(format!("publish_verification_failed:{reason}"));}
+            let verified=publish_evidence["checks"].as_array().is_some_and(|checks|{
+                !checks.is_empty() && checks.iter().all(|check| check["passed"]==true)
+            });
+            if !verified {return Err("publish_verification_failed:no_verified_published_url".into());}
             let mut accepted=result.clone();
             accepted["status"]=json!("SUCCEEDED");
             accepted["reason"]=json!("operator_verified_publication");

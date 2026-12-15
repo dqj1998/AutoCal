@@ -115,7 +115,7 @@ URLs instead of git statistics:
     "stdout_contains": ["\"state\": \"ready\""]
   }],
   "publish": {
-    "result_file": "publish-result.json",
+    "result_file": "/Users/dqj/HDD/autocal-results/{run}/autocal-result.json",
     "expected_status": 200,
     "url_contains": [],
     "page_contains": []
@@ -123,12 +123,25 @@ URLs instead of git statistics:
 }
 ```
 
-`run_budget_seconds` replaces the 15-minute default (range 60–86400). A failing
+`result_file` is either workspace relative or absolute with a `{run}`
+placeholder. The absolute form keeps the file out of every worktree, so an
+untracked result can neither dirty a repository nor be read back as another
+run's evidence. `run_budget_seconds` replaces the 15-minute default (range
+60–86400). A failing
 preflight rejects the run before a session is created and reports the captured
 output. The executor is told to use BrowserSkill against the already-running,
 logged-in Chrome, and the supervisor exports a stable `BSK_SCOPE` so tabs can be
-closed when the run ends. The executor must write `publish-result.json` under
-its workspace:
+closed when the run ends. The executor must write the resolved result file
+(AutoCal creates its directory before dispatch):
+
+```json
+{"finished":true,"published":[],"drafts":[]}
+```
+
+`finished: true` declares the task complete with nothing to publish. AutoCal
+then records `FINISHED / finished_without_publication`: the run is over, but no
+published URL was independently re-opened, so it is not `SUCCEEDED`. When the
+run did publish, list every URL and leave `finished` out:
 
 ```json
 {"published":[{"platform":"medium","url":"https://..."}],"drafts":[]}
@@ -450,9 +463,9 @@ autocal runs rerun OLD_RUN --event NEW_EVENT --operator OPERATOR \
 
 Resolution requires an independently persisted supervisor stop receipt and
 retains the original result. `runs accept` requires the same stop receipt,
-re-opens every URL in `publish-result.json` in the same logged-in browser,
-requires an empty `drafts` list, then rewrites the result as `SUCCEEDED /
-operator_verified_publication` and
+re-opens every URL in the run's resolved result file in the same logged-in
+browser, requires an empty `drafts` list and at least one URL that passed, then
+rewrites the result as `SUCCEEDED / operator_verified_publication` and
 queues one correction message on Telegram. It refuses missing, unreachable or
 content-mismatched URLs, and it never executes or resumes a session.
 Rerun records an audited idempotent relationship, never clears the old event or
