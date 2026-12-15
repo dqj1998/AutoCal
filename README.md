@@ -147,6 +147,11 @@ run did publish, list every URL and leave `finished` out:
 {"published":[{"platform":"medium","url":"https://..."}],"drafts":[]}
 ```
 
+A bare URL string in `published` (for example `{"published":["https://..."],"drafts":[]}`)
+is also accepted; when `platform` is omitted, AutoCal infers it from the URL
+host (`unknown` when the host is not recognised). An entry with no URL fails
+with `url_missing`.
+
 AutoCal re-opens every URL in the same logged-in browser (the publishing run's
 BrowserSkill scope), requires the final URL to still be the published post,
 checks the optional `page_contains` strings, and requires `drafts` to be empty.
