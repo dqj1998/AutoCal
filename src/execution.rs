@@ -7,6 +7,10 @@ fn failed(reason: &'static str) -> Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE, reason)
 }
 
+fn sandboxed(settings: &crate::config::Project, instruction: &Instruction) -> bool {
+    !instruction.local && (settings.sandbox || instruction.project == crate::config::DIRECT_ALIAS)
+}
+
 async fn save(
     app: &App,
     run: &str,
@@ -279,7 +283,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
             return finish(app, &run, evidence["pending_result"].clone()).await;
         }
     }
-    let sandboxed = settings.sandbox || instruction.project == crate::config::DIRECT_ALIAS;
+    let sandboxed = sandboxed(settings, &instruction);
     let workspace = if sandboxed {
         let root = config.state_directory.join("workspaces");
         supervisor::private_directory(&root).map_err(|_| storage_fault())?;
@@ -1405,6 +1409,38 @@ mod tests {
         ]});
         assert_eq!(document_status(&entries, "https://x.test/posts/1/"), Some(200));
         assert_eq!(document_status(&entries, "https://x.test/posts/2"), None);
+    }
+
+    #[test]
+    fn local_prefix_bypasses_sandbox_for_the_direct_workspace() {
+        let mut project = crate::config::Project {
+            directory: "/tmp/direct".into(),
+            sandbox: true,
+            verification_version: "direct-v1".into(),
+            verification: vec![],
+            covered_instructions: vec![],
+            run_budget_seconds: 900,
+            preflight: vec![],
+            publish: None,
+            executor: None,
+        };
+        let mut instruction = Instruction {
+            start_ms: 0,
+            project: crate::config::DIRECT_ALIAS.into(),
+            summary: "task".into(),
+            text: "task".into(),
+            local: false,
+            attachments: vec![],
+        };
+        assert!(sandboxed(&project, &instruction));
+        instruction.local = true;
+        assert!(!sandboxed(&project, &instruction));
+        project.sandbox = false;
+        instruction.local = false;
+        instruction.project = "demo".into();
+        assert!(!sandboxed(&project, &instruction));
+        instruction.project = crate::config::DIRECT_ALIAS.into();
+        assert!(sandboxed(&project, &instruction));
     }
 
     #[test]
