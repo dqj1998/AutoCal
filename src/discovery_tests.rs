@@ -71,6 +71,83 @@ fn events_without_an_alias_route_to_the_direct_workspace() {
 }
 
 #[test]
+fn empty_description_falls_back_to_the_title() {
+    let (_root, config, _ledger) = fixture();
+    let mut event = event("title-only", NOW);
+    event.summary = "[demo] 清理HDD路径下及各个项目的旧发布包".into();
+    event.description = String::new();
+    let (instruction, project) = validate(&config, &event).unwrap();
+    assert_eq!(instruction.project, "demo");
+    assert_eq!(instruction.summary, "清理HDD路径下及各个项目的旧发布包");
+    assert_eq!(instruction.text, "清理HDD路径下及各个项目的旧发布包");
+    assert_eq!(project.directory, config.projects["demo"].directory);
+
+    event.summary = "Write a generic report".into();
+    let mut direct = config.projects.get("demo").cloned().unwrap();
+    direct.sandbox = true;
+    let mut direct_config = config.clone();
+    direct_config
+        .projects
+        .insert(crate::config::DIRECT_ALIAS.into(), direct);
+    let (instruction, project) = validate(&direct_config, &event).unwrap();
+    assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
+    assert_eq!(instruction.text, "Write a generic report");
+    assert!(project.sandbox);
+}
+
+#[test]
+fn description_with_only_a_report_block_falls_back_to_the_title() {
+    let (_root, config, _ledger) = fixture();
+    let mut event = event("report-only", NOW);
+    event.description = format!("{REPORT_START}old result{REPORT_END}");
+    let (instruction, _) = validate(&config, &event).unwrap();
+    assert_eq!(instruction.text, "Test configured checks");
+}
+
+#[test]
+fn local_prefix_is_case_insensitive_and_routes_to_unsandboxed_direct() {
+    let (_root, config, _ledger) = fixture();
+    let mut direct = config.projects.get("demo").cloned().unwrap();
+    direct.sandbox = true;
+    let mut direct_config = config.clone();
+    direct_config
+        .projects
+        .insert(crate::config::DIRECT_ALIAS.into(), direct);
+    for prefix in ["[local]", "[LOCAL]", "[Local]"] {
+        let mut evt = event("local", NOW);
+        evt.summary = format!("{prefix} 继续开发 AutoCal");
+        evt.description = String::new();
+        let (instruction, project) = validate(&direct_config, &evt).unwrap();
+        assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
+        assert_eq!(instruction.summary, "继续开发 AutoCal");
+        assert_eq!(instruction.text, "继续开发 AutoCal");
+        assert!(instruction.local);
+        assert!(project.sandbox); // direct workspace still defaults sandboxed without [local]
+    }
+    let mut evt = event("local-with-description", NOW);
+    evt.summary = "[LOCAL] 开发任务".into();
+    evt.description = "Implement the change".into();
+    let (instruction, _) = validate(&direct_config, &evt).unwrap();
+    assert_eq!(instruction.summary, "开发任务");
+    assert_eq!(instruction.text, "Implement the change");
+    assert!(instruction.local);
+
+    // The marker is not a normal project alias and requires the direct block.
+    let mut evt = event("local-without-direct", NOW);
+    evt.summary = "[local] 开发任务".into();
+    assert!(matches!(
+        validate(&config, &evt),
+        Err(reason) if reason == "unknown_project_alias"
+    ));
+    // A named alias never inherits local execution.
+    let mut evt = event("named", NOW);
+    evt.summary = "[demo] 开发任务".into();
+    let (instruction, project) = validate(&config, &evt).unwrap();
+    assert!(!instruction.local);
+    assert!(!project.sandbox);
+}
+
+#[test]
 fn malformed_alias_still_requires_a_registered_alias() {
     let (_root, mut config, _ledger) = fixture();
     let direct = config.projects.get("demo").cloned().unwrap();

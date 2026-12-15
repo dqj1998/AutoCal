@@ -44,7 +44,9 @@ selected. A title without `[ALIAS]` is a **direct task** when the optional
 `direct` block is configured; its whole title becomes the task summary and no
 project entry is required. The description is passed to the executor as the
 task instructions (the
-`<!-- AutoCal:begin -->` report block, when present, is removed). Calendar
+`<!-- AutoCal:begin -->` report block, when present, is removed). When the
+description is empty (or contains only the report block), the title is used as
+the task instructions. Calendar
 attachments are downloaded before the session is created and their local paths
 are appended to the prompt; a missing or unreadable attachment rejects the run
 instead of letting the model invent its contents. Attachment downloads require
@@ -89,6 +91,13 @@ isolated, but the task cannot see ignored files until they are committed or
 un-ignored. Sandbox directories are retained under `<state>/workspaces` for
 evidence; remove old ones with the normal retention cleanup. The same attachment
 rule applies to a named project with `"sandbox": true`.
+
+A title starting with `[local]` (case-insensitive, for example `[LOCAL] Fix
+tests`) explicitly opts a direct task out of the per-run sandbox: the run uses
+the `direct.workspace` live directory, requires a clean worktree, and rejects
+with `dirty_worktree_automatic_execution_refused` otherwise. The `[local]`
+marker is stripped from the task summary and the direct block must still be
+configured. Without the marker, direct tasks stay sandboxed.
 
 ### Browser publishing runs
 

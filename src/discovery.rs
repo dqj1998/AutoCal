@@ -22,6 +22,11 @@ pub(crate) struct Instruction {
     pub project: String,
     pub summary: String,
     pub text: String,
+    /// Explicit `[local]` prefix: run on the live workspace without the
+    /// per-run sandbox copy. Defaults to false so persisted snapshots remain
+    /// sandboxed.
+    #[serde(default)]
+    pub local: bool,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
 }
@@ -34,11 +39,22 @@ fn storage(error: impl std::fmt::Display) -> String {
 
 fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
     let summary = event.summary.trim();
-    let (project, title) = if let Some(rest) = summary.strip_prefix('[') {
-        rest.split_once(']')
-            .ok_or("title_requires_registered_alias")?
+    let (project, title, local) = if summary
+        .get(.."[local]".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[local]"))
+    {
+        (
+            crate::config::DIRECT_ALIAS,
+            &summary["[local]".len()..],
+            true,
+        )
+    } else if let Some(rest) = summary.strip_prefix('[') {
+        let (project, title) = rest
+            .split_once(']')
+            .ok_or("title_requires_registered_alias")?;
+        (project, title, false)
     } else if config.projects.contains_key(crate::config::DIRECT_ALIAS) {
-        (crate::config::DIRECT_ALIAS, summary)
+        (crate::config::DIRECT_ALIAS, summary, false)
     } else {
         return Err("title_requires_registered_alias".into());
     };
@@ -46,7 +62,7 @@ fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
         return Err("task_title_empty".into());
     }
     let description = &event.description;
-    let text = if let Some((before, rest)) = description.split_once(REPORT_START) {
+    let description_text = if let Some((before, rest)) = description.split_once(REPORT_START) {
         let (_, after) = rest
             .split_once(REPORT_END)
             .ok_or("malformed_autocal_report")?;
@@ -60,6 +76,13 @@ fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
         }
         description.clone()
     };
+    // The title is a complete instruction when the event body is empty (or
+    // holds only an AutoCal report block).
+    let text = if description_text.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        description_text
+    };
     if text.trim().is_empty() {
         return Err("instruction_empty".into());
     }
@@ -71,6 +94,7 @@ fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
         project: project.into(),
         summary: title.trim().into(),
         text: text.trim().into(),
+        local,
         attachments: crate::attachments::normalize(&event.attachments),
     })
 }
