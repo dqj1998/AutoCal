@@ -168,6 +168,7 @@ pub(crate) fn worker(
         };
         let mut next_scan = 0;
         let mut clock_fault_alerted = false;
+        let mut source_fault_alerted = false;
         while !stopping.load(Ordering::Relaxed) {
             let tick = async {
                 let wall = std::time::SystemTime::now()
@@ -175,9 +176,32 @@ pub(crate) fn worker(
                     .map_err(|_| "delivery_clock_unavailable")?
                     .as_millis();
                 let now = i64::try_from(wall).map_err(|_| "delivery_clock_overflow")?;
-                let source = Source::connect(&config, fixture.as_deref())
-                    .await
-                    .unwrap_or(Source::Unavailable);
+                let source = match Source::connect(&config, fixture.as_deref()).await {
+                    Ok(source) => {
+                        if source_fault_alerted {
+                            crate::ops::log(&config, "calendar_source_recovered");
+                        }
+                        source_fault_alerted = false;
+                        source
+                    }
+                    Err(reason) => {
+                        if !source_fault_alerted {
+                            source_fault_alerted = true;
+                            crate::ops::log_detail(
+                                &config,
+                                "calendar_claims_paused_source",
+                                &reason,
+                            );
+                            let alert = format!(
+                                "AutoCal: calendar discovery and claims are paused ({reason}).\nEvery calendar task will be skipped until the calendar credentials are fixed. Run:\nautocal auth status <config>\nautocal auth refresh <config>\nIf refresh fails, run autocal auth login <config>."
+                            );
+                            if crate::outbox::alert(&ledger.gate, &alert).is_err() {
+                                crate::ops::log(&config, "operational_alert_not_queued");
+                            }
+                        }
+                        Source::Unavailable
+                    }
+                };
                 let clock = clock_now();
                 // A latched clock fault blocks the scan below, so surface it once per service
                 // start instead of skipping every scan interval silently.
