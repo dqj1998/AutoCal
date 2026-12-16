@@ -314,6 +314,15 @@ impl Ledger {
     }
 
     fn record(&self, config: &Config, event: &Event, lower: i64, cutoff: i64) -> Result<()> {
+        // Google Calendar synthesizes blank "CANCELLED" tombstones for old
+        // occurrences of a rescheduled/deleted recurring series. They carry
+        // no user task intent and must not produce cancellation notices.
+        if event.status == "cancelled"
+            && event.summary.trim() == "CANCELLED"
+            && event.description.trim().is_empty()
+        {
+            return Ok(());
+        }
         if event.id.is_empty()
             || event.id.len() > 1024
             || !event

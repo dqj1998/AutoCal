@@ -565,6 +565,23 @@ async fn multiday_backlog_segments_and_recurring_instance_ids_remain_independent
 }
 
 #[tokio::test]
+async fn blank_cancelled_series_tombstones_are_ignored() {
+    let (_root, config, ledger) = fixture();
+    let mut ghost = event("series_ghost", NOW);
+    ghost.status = "cancelled".into();
+    ghost.summary = "CANCELLED".into();
+    ghost.description = String::new();
+    let mut real = event("series_real_cancel", NOW);
+    real.status = "cancelled".into();
+    let fake = Fake::new(vec![ghost, real]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    let report = ledger.report(&config.calendar_id).unwrap();
+    let events = report["events"].as_array().unwrap();
+    assert!(!events.iter().any(|row| row["event_id"] == "series_ghost"));
+    assert_eq!(phase(&ledger, &config, "series_real_cancel"), "CANCELLED");
+}
+
+#[tokio::test]
 async fn lost_claim_response_is_verified_but_ambiguous_intent_is_never_repatched() {
     for mode in [3, 4] {
         let (_root, config, ledger) = fixture();
