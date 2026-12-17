@@ -493,3 +493,57 @@ test("delivery-lost prompt is never resent, keeps the repository blocked, and ha
     assert.equal(JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json"))).prompts, 1);
   } finally { await f.close(); }
 });
+
+test("service periodically backs up future events read-only and CLI restore only recreates missing events", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    const start = Date.now() + 3_600_000;
+    const future = f.event("future-1", "fixture success");
+    future.summary = "[demo] Future appointment";
+    future.start = { dateTime: new Date(start).toISOString(), timeZone: "Asia/Tokyo" };
+    future.end = { dateTime: new Date(start + 3_600_000).toISOString(), timeZone: "Asia/Tokyo" };
+    future.location = "Room 9";
+    delete future.description;
+    f.setEvents([future]);
+    await f.start();
+    const latest = join(f.config.state_directory, "calendar-backups", "latest.json");
+    const snapshot = await wait(() => {
+      if (!existsSync(latest)) return null;
+      const parsed = JSON.parse(readFileSync(latest));
+      return parsed.event_count === 1 ? parsed : null;
+    });
+    assert.equal(snapshot.events[0].id, "future-1");
+    assert.equal(snapshot.events[0].location, "Room 9");
+    const untouched = JSON.parse(readFileSync(join(f.directory, "calendar.json"))).events[0];
+    assert.deepEqual(untouched.extendedProperties ?? undefined, undefined, "backup must not write Calendar");
+    await f.stop();
+
+    // Simulate Calendar data loss, then explicitly restore via the CLI.
+    f.setEvents([]);
+    const binary = join(root, "target/debug/autocal");
+    const configPath = join(f.directory, "config.json");
+    const plan = spawnSync(binary, ["backup", "restore", "plan", "--config", configPath, "--fixture", f.directory], { encoding: "utf8" });
+    assert.equal(plan.status, 0, plan.stderr);
+    const planned = JSON.parse(plan.stdout);
+    assert.equal(planned.missing_count, 1);
+    assert.equal(planned.snapshot_is_stale, false);
+    const apply = spawnSync(binary, ["backup", "restore", "apply", "--config", configPath, "--fixture", f.directory,
+      "--operator", "fixture", "--reason", "simulated loss", "--evidence", "calendar emptied",
+      "--confirm-calendar", f.config.calendar_id, "--confirm-missing", "1"], { encoding: "utf8" });
+    assert.equal(apply.status, 0, apply.stderr);
+    assert.equal(JSON.parse(apply.stdout).status, "COMPLETE");
+    const calendar = JSON.parse(readFileSync(join(f.directory, "calendar.json")));
+    assert.equal(calendar.events.length, 1);
+    const restored = calendar.events[0];
+    assert.match(restored.id, /^autocalrestore/);
+    assert.equal(restored.summary, "[demo] Future appointment");
+    assert.equal(restored.location, "Room 9");
+    assert.equal(restored.end.dateTime, future.end.dateTime);
+    assert.ok(restored.extendedProperties.private["autocal.restore_id"]);
+    const replay = spawnSync(binary, ["backup", "restore", "plan", "--config", configPath, "--fixture", f.directory], { encoding: "utf8" });
+    assert.equal(replay.status, 0, replay.stderr);
+    const replayed = JSON.parse(replay.stdout);
+    assert.equal(replayed.missing_count, 0);
+    assert.equal(replayed.already_restored, 1);
+  } finally { await f.close(); }
+});

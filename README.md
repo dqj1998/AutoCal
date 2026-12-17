@@ -949,6 +949,73 @@ installation. Live M1 needs the dedicated Calendar ID, approved writer list and
 explicit permission for the chosen credential setup plus bounded test-calendar
 ACL/event reads and conditional writes. Do not paste credentials into chat.
 
+### Periodic Calendar backup and disaster restore
+
+The scheduler writes a versioned backup of **future** appointments without
+ever writing to Calendar during backup. By default snapshots live in the
+private `0600` file / `0700` directory tree `<state_directory>/calendar-backups`;
+an explicit private directory (for example on an external disk) can be chosen
+in configuration:
+
+```json
+"backup": {
+  "directory": "/absolute/private/calendar-backups",
+  "interval_seconds": 3600,
+  "retain": 30
+}
+```
+
+`interval_seconds` defaults to 3600 and `retain` to 30. The service runs a
+backup at startup and then on that interval. Each successful scan reads the
+complete upcoming event list (all pages, `singleEvents=true`, no `syncToken`),
+verifies the Calendar writer ACL, drops cancelled and already-past events, and
+atomically writes an immutable checksummed `snapshot-<ms>-<sha>.json` plus
+`latest.json`. Event fields AutoCal does not model (`end`, `location`,
+`reminders`, recurrence expansion fields, ...) are preserved verbatim. A failed
+or partial page scan leaves the previous `latest.json` untouched. Old snapshots
+are pruned by `retain`, but the newest non-empty snapshot is always kept even if
+a later scan sees an unexpectedly empty calendar, and `status.json` records the
+last success/failure and any sharp drop anomaly.
+
+Backup is strictly read-only. Restore is an explicit, operator-confirmed CLI
+action and treats Calendar as the only source of truth:
+
+```sh
+autocal backup status --config /absolute/private/config.json
+autocal backup sync --config /absolute/private/config.json   # optional manual read-only sync
+autocal backup restore plan --config /absolute/private/config.json
+# Stop the AutoCal service before applying (the command takes the state lock).
+autocal backup restore apply --config /absolute/private/config.json \
+  --operator NAME --reason "Calendar data loss" --evidence "incident ticket" \
+  --confirm-calendar CALENDAR_ID --confirm-missing N
+```
+
+`restore plan` never writes Calendar. It paginates the current Calendar, then
+looks up every future backup event by its original id (and by the deterministic
+restore id for an earlier partial restore). Existing events are left byte-for-
+byte untouched even when their time or description differs from the backup;
+cancelled events in Calendar are respected and never resurrected; events that
+already moved into the past are skipped. Only events that are definitely absent
+(`404`) are listed as `missing`. Any Calendar-only event, newer `updated` time,
+or modified same-id event makes the plan report `snapshot_is_stale` with reasons;
+`apply` refuses to proceed unless the operator explicitly adds
+`--allow-calendar-ahead` after reviewing the plan, and even then it still only
+creates missing events and never patches or deletes anything.
+
+`apply` re-plans under the state lock, requires the exact Calendar id and
+`--confirm-missing N` from the reviewed plan, writes a durable journal and
+receipt, and inserts each missing event with a deterministic base32hex id
+(`autocalrestore<sha256>`) plus private marker `autocal.restore_id`. The payload
+preserves summary, description, location, start/end, recurrence field if
+present, reminders, and user extended properties, stripping only old AutoCal
+claim/run ownership markers so a restored event is not permanently blocked.
+A lost insert reply is reconciled by GET on the deterministic id; the insert is
+never blindly replayed. Re-running restore is idempotent and reports already
+restored events. Recurring events are expanded by Google (`singleEvents=true`)
+and restored as individual future occurrences; the original RRULE series is not
+reconstructed. Snapshots contain private Calendar content, so keep the backup
+directory private and choose a backup directory outside the repository.
+
 ### Permanent Google Calendar setup
 
 The user requested reuse of the existing AgentCal OAuth client instead of a new

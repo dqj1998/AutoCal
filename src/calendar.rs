@@ -37,6 +37,10 @@ pub(crate) struct Event {
     pub event_type: String,
     #[serde(default)]
     pub extended_properties: Properties,
+    /// Keep every Calendar field AutoCal does not model (end, recurrence,
+    /// location, reminders, ...) so fixture round-trips and backups are lossless.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn default_type() -> String {
@@ -146,6 +150,32 @@ pub(crate) trait Calendar {
         _description: &str,
         _properties: BTreeMap<String, String>,
     ) -> std::result::Result<(), PatchError> {
+        Err(PatchError::Rejected(501))
+    }
+    /// Open-ended future listing used only by read-only backups. It never
+    /// supplies a syncToken and never mixes one with time bounds.
+    async fn list_upcoming(&self, lower_ms: i64, page: Option<&str>) -> Result<Page> {
+        self.list(lower_ms, 253_402_300_799_000, page).await
+    }
+    /// Distinguishes a definitely absent event (404) from an unknown read
+    /// error. Restore aborts on the latter and never treats it as missing.
+    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
+        match self.get(id).await {
+            Ok(event) => Ok(Some(event)),
+            Err(error)
+                if error == "calendar_http_404"
+                    || error == "event_not_found"
+                    || error == "missing"
+                    || error == "synthetic_event_missing" =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// Creates one event with a caller-supplied id so a lost response can be
+    /// reconciled by GET instead of blindly inserting a duplicate.
+    async fn insert(&self, _event: &Value) -> std::result::Result<Event, PatchError> {
         Err(PatchError::Rejected(501))
     }
 }
@@ -286,8 +316,76 @@ impl GoogleCalendar {
         Ok(total)
     }
 
+    pub(crate) async fn list_upcoming_raw(
+        &self,
+        lower_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
+        let mut request = self.client.get(self.url(&["events"])?).query(&[
+            ("singleEvents", "true"),
+            ("showDeleted", "false"),
+            ("maxResults", "2500"),
+            ("timeMin", &timestamp(lower_ms)?),
+        ]);
+        if let Some(page) = page {
+            request = request.query(&[("pageToken", page)]);
+        }
+        serde_json::from_value(self.json(request).await?).map_err(|_| "invalid_events_page".into())
+    }
+
+    pub(crate) async fn lookup_raw(&self, id: &str) -> Result<Option<Event>> {
+        let response = self
+            .client
+            .get(self.url(&["events", id])?)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|_| "calendar_response_unknown")?;
+        if response.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("calendar_http_{}", response.status().as_u16()));
+        }
+        let value = read_json(response).await?;
+        let event: Event = serde_json::from_value(value).map_err(|_| "invalid_event_response")?;
+        if event.id != id || event.etag.is_empty() {
+            return Err("event_identity_or_etag_mismatch".into());
+        }
+        Ok(Some(event))
+    }
+
+    pub(crate) async fn insert_event(
+        &self,
+        event: &Value,
+    ) -> std::result::Result<Event, PatchError> {
+        let response = self
+            .client
+            .post(self.url(&["events"]).map_err(|_| PatchError::Unknown)?)
+            .bearer_auth(&self.token)
+            .query(&[("sendUpdates", "none")])
+            .json(event)
+            .send()
+            .await
+            .map_err(|_| PatchError::Unknown)?;
+        match response.status().as_u16() {
+            200..=299 => {
+                let value = read_json(response).await.map_err(|_| PatchError::Unknown)?;
+                let created: Event =
+                    serde_json::from_value(value).map_err(|_| PatchError::Unknown)?;
+                if created.id.is_empty() || created.etag.is_empty() {
+                    return Err(PatchError::Unknown);
+                }
+                Ok(created)
+            }
+            409 | 412 => Err(PatchError::Conflict),
+            code @ (400 | 401 | 403 | 404 | 410 | 429) => Err(PatchError::Rejected(code)),
+            _ => Err(PatchError::Unknown),
+        }
+    }
+
     async fn json(&self, request: reqwest::RequestBuilder) -> Result<Value> {
-        let mut response = request
+        let response = request
             .bearer_auth(&self.token)
             .send()
             .await
@@ -295,19 +393,24 @@ impl GoogleCalendar {
         if !response.status().is_success() {
             return Err(format!("calendar_http_{}", response.status().as_u16()));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "calendar_body_unknown")?
-        {
-            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err("calendar_response_too_large".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| "invalid_calendar_json".into())
+        read_json(response).await
     }
+}
+
+async fn read_json(response: reqwest::Response) -> Result<Value> {
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "calendar_body_unknown")?
+    {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err("calendar_response_too_large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid_calendar_json".into())
 }
 
 fn timestamp(ms: i64) -> Result<String> {
@@ -368,6 +471,18 @@ impl Calendar for GoogleCalendar {
                 _ => {}
             }
         }
+    }
+
+    async fn list_upcoming(&self, lower_ms: i64, page: Option<&str>) -> Result<Page> {
+        self.list_upcoming_raw(lower_ms, page).await
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
+        self.lookup_raw(id).await
+    }
+
+    async fn insert(&self, event: &Value) -> std::result::Result<Event, PatchError> {
+        self.insert_event(event).await
     }
 
     async fn list(&self, lower_ms: i64, upper_ms: i64, page: Option<&str>) -> Result<Page> {

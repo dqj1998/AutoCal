@@ -109,6 +109,47 @@ impl Calendar for Source {
             Self::Fixture(path) => fixture_patch(path, event, Some(description), properties),
         }
     }
+    async fn list_upcoming(&self, _lower_ms: i64, _page: Option<&str>) -> Result<Page> {
+        match self {
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+            Self::Google(client) => client.list_upcoming_raw(_lower_ms, _page).await,
+            Self::Fixture(path) => Ok(Page {
+                items: load(path)?.events,
+                next_page_token: None,
+            }),
+        }
+    }
+    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
+        match self {
+            Self::Unavailable => Err("calendar_credentials_unavailable".into()),
+            Self::Google(client) => client.lookup_raw(id).await,
+            Self::Fixture(path) => Ok(load(path)?.events.into_iter().find(|event| event.id == id)),
+        }
+    }
+    async fn insert(&self, event: &Value) -> std::result::Result<Event, PatchError> {
+        match self {
+            Self::Unavailable => Err(PatchError::Rejected(503)),
+            Self::Google(client) => client.insert_event(event).await,
+            Self::Fixture(path) => {
+                let mut fixture = load(path).map_err(|_| PatchError::Unknown)?;
+                let id = event["id"].as_str().ok_or(PatchError::Rejected(400))?;
+                if fixture.events.iter().any(|existing| existing.id == id) {
+                    return Err(PatchError::Conflict);
+                }
+                let mut object = event
+                    .as_object()
+                    .cloned()
+                    .ok_or(PatchError::Rejected(400))?;
+                object.insert("etag".into(), json!("\"fixture-v1\""));
+                object.insert("status".into(), json!("confirmed"));
+                let created: Event = serde_json::from_value(Value::Object(object))
+                    .map_err(|_| PatchError::Rejected(400))?;
+                fixture.events.push(created.clone());
+                crate::auth::durable_json(path, &fixture).map_err(|_| PatchError::Unknown)?;
+                Ok(created)
+            }
+        }
+    }
 }
 
 fn fixture_patch(
@@ -167,8 +208,10 @@ pub(crate) fn worker(
             Ok(sample.wall_ms)
         };
         let mut next_scan = 0;
+        let mut next_backup = 0;
         let mut clock_fault_alerted = false;
         let mut source_fault_alerted = false;
+        let mut backup_fault_alerted = false;
         while !stopping.load(Ordering::Relaxed) {
             let tick = async {
                 let wall = std::time::SystemTime::now()
@@ -241,6 +284,26 @@ pub(crate) fn worker(
                             .ok_or("service_required")?
                             .scan_seconds as i64
                             * 1000;
+                }
+                if now >= next_backup && !matches!(source, Source::Unavailable) {
+                    match crate::backup::sync(&source, &config, now).await {
+                        Ok(summary) => {
+                            if backup_fault_alerted {
+                                crate::ops::log(&config, "calendar_backup_recovered");
+                            }
+                            if let Some(anomaly) = &summary.anomaly {
+                                crate::ops::log_detail(&config, "calendar_backup_anomaly", anomaly);
+                            }
+                            backup_fault_alerted = false;
+                        }
+                        Err(reason) => {
+                            if !backup_fault_alerted {
+                                backup_fault_alerted = true;
+                                crate::ops::log_detail(&config, "calendar_backup_failed", &reason);
+                            }
+                        }
+                    }
+                    next_backup = now.saturating_add(config.backup_interval_ms());
                 }
                 finalize_unexecuted(&ledger, &config, now)?;
                 recover_completed(&ledger, &config, now)?;

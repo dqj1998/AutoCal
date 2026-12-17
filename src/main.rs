@@ -7,6 +7,8 @@ mod attachments;
 #[cfg(unix)]
 mod auth;
 #[cfg(unix)]
+mod backup;
+#[cfg(unix)]
 mod calendar;
 #[cfg(unix)]
 mod clock;
@@ -77,7 +79,7 @@ fn main() -> ExitCode {
         [command, ..]
             if matches!(
                 command.as_str(),
-                "runs" | "doctor" | "install" | "cleanup" | "outbox" | "clock"
+                "runs" | "doctor" | "install" | "cleanup" | "outbox" | "clock" | "backup"
             ) =>
         {
             match ops::run(&args) {

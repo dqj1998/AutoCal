@@ -29,6 +29,8 @@ pub(crate) struct Config {
     pub acceptance_window: Option<crate::window::Window>,
     #[serde(default)]
     pub handoff_regression: Option<crate::regression::Regression>,
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -55,6 +57,47 @@ fn retention_days() -> u32 {
 }
 fn progress_seconds() -> u64 {
     60
+}
+fn backup_interval_seconds() -> u64 {
+    3600
+}
+fn backup_retain() -> u32 {
+    30
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BackupConfig {
+    /// Absolute private directory outside the repository. Defaults to
+    /// `<state_directory>/calendar-backups`.
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    #[serde(default = "backup_interval_seconds")]
+    pub interval_seconds: u64,
+    #[serde(default = "backup_retain")]
+    pub retain: u32,
+}
+
+impl Config {
+    pub(crate) fn backup_directory(&self) -> PathBuf {
+        self.backup
+            .as_ref()
+            .and_then(|backup| backup.directory.clone())
+            .unwrap_or_else(|| self.state_directory.join("calendar-backups"))
+    }
+    pub(crate) fn backup_interval_ms(&self) -> i64 {
+        self.backup
+            .as_ref()
+            .map(|backup| backup.interval_seconds)
+            .unwrap_or_else(backup_interval_seconds) as i64
+            * 1000
+    }
+    pub(crate) fn backup_retain(&self) -> usize {
+        self.backup
+            .as_ref()
+            .map(|backup| backup.retain)
+            .unwrap_or_else(backup_retain) as usize
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -325,6 +368,16 @@ impl Config {
         if let Some(regression) = &self.handoff_regression {
             regression.validate(self)?;
         }
+        if let Some(backup) = &self.backup
+            && (backup
+                .directory
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+                || !(1..=86_400).contains(&backup.interval_seconds)
+                || !(1..=1000).contains(&backup.retain))
+        {
+            return Err("invalid_backup_config".into());
+        }
         Ok(())
     }
 }
@@ -510,6 +563,7 @@ mod tests {
             service: None,
             acceptance_window: None,
             handoff_regression: None,
+            backup: None,
         };
         config.validate().unwrap();
         assert!(config.projects.contains_key(DIRECT_ALIAS));
@@ -566,6 +620,7 @@ mod tests {
             service: None,
             acceptance_window: None,
             handoff_regression: None,
+            backup: None,
         }
     }
 
