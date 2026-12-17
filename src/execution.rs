@@ -551,7 +551,7 @@ async fn admit_candidate(
     }
     if let Some(publish) = &settings.publish {
         text.push_str(&format!(
-            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish. When the run did publish, put each item in \"published\" as an object with its platform and URL, for example {{\"finished\":true,\"published\":[{{\"platform\":\"youtube\",\"url\":\"https://...\"}}],\"drafts\":[]}} (a bare URL string is also accepted). AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence.",
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish. When the run did publish, put each item in \"published\" as an object with its platform and URL, for example {{\"finished\":true,\"published\":[{{\"platform\":\"youtube\",\"url\":\"https://...\"}}],\"drafts\":[]}} (a bare URL string is also accepted). AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence. Before listing a URL, make sure the logged-in browser opens it directly and shows the published item; Slack permalinks are resolved to the workspace's app channel page automatically.",
             publish.result_path(&workspace, &run).display()
         ));
     }
@@ -752,12 +752,145 @@ async fn stop_with_result(
 /// The rendered page observed by re-opening the published URL in the same
 /// logged-in browser that performed the publish.
 struct BrowserPage {
+    target_url: String,
     final_url: String,
     title: String,
     text: String,
     truncated: bool,
     status: Option<u16>,
     elapsed_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum SlackTarget {
+    /// Already an app.slack.com URL; normalized to the stable channel page.
+    App(String),
+    /// A workspace archive/message permalink; needs the workspace team id.
+    Archive { host: String, channel: String },
+}
+
+fn valid_slack_id(segment: &str) -> bool {
+    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Slack `/archives/...` and `/messages/...` permalinks open as a desktop-app
+/// redirect interstitial instead of the message, and the web client drops a
+/// `/thread/...` path when it restores a fresh tab. Both therefore fail the
+/// verifier's load-event and final-URL checks even though the message exists.
+/// Resolve those links to the workspace's app channel page so verification
+/// still proves the logged-in browser opened the same channel.
+fn slack_target(url: &str) -> Option<SlackTarget> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host == "app.slack.com" {
+        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        if segments.next()? != "client" {
+            return None;
+        }
+        let team = segments.next()?;
+        let channel = segments.next()?;
+        if !valid_slack_id(team) || !valid_slack_id(channel) {
+            return None;
+        }
+        return Some(SlackTarget::App(format!(
+            "https://app.slack.com/client/{team}/{channel}"
+        )));
+    }
+    if !host.ends_with(".slack.com") {
+        return None;
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    if !matches!(segments.next()?, "archives" | "messages") {
+        return None;
+    }
+    let channel = segments.next()?;
+    if !valid_slack_id(channel) {
+        return None;
+    }
+    Some(SlackTarget::Archive {
+        host,
+        channel: channel.to_owned(),
+    })
+}
+
+/// Discover the workspace team id by opening its logged-in root, which
+/// redirects to `https://app.slack.com/client/<TEAM>/<CHANNEL>`.
+fn slack_app_channel(
+    bsk: &std::path::Path,
+    scope: &str,
+    browser: Option<&str>,
+    host: &str,
+    channel: &str,
+) -> Option<String> {
+    let root = format!("https://{host}/");
+    let (exit, stdout, _) = bsk_command(
+        bsk,
+        scope,
+        browser,
+        &[
+            "open",
+            &root,
+            "--json",
+            "--max-tokens",
+            "200",
+            "--timeout-ms",
+            "20000",
+        ],
+        std::time::Duration::from_secs(60),
+    )
+    .ok()?;
+    if exit != 0 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&stdout).ok()?;
+    let app_url = value["url"].as_str()?;
+    let rest = app_url.split_once("app.slack.com/client/")?.1;
+    let team = rest.split('/').next()?;
+    if !valid_slack_id(team) {
+        return None;
+    }
+    Some(format!("https://app.slack.com/client/{team}/{channel}"))
+}
+
+/// Map a published URL to the URL that BrowserSkill can actually reopen. The
+/// original URL stays in the evidence; this only selects a verifiable target
+/// for known Slack interstitials/SPA routes.
+fn browser_target_url(
+    bsk: &std::path::Path,
+    scope: &str,
+    browser: Option<&str>,
+    url: &str,
+) -> String {
+    match slack_target(url) {
+        Some(SlackTarget::App(channel_url)) => channel_url,
+        Some(SlackTarget::Archive { host, channel }) => {
+            let resolved = slack_app_channel(bsk, scope, browser, &host, &channel);
+            // The discovery open left a session behind; close it so the real
+            // verification open starts as a fresh first action in this scope.
+            let _ = bsk_command(
+                bsk,
+                scope,
+                browser,
+                &["close", "--json"],
+                std::time::Duration::from_secs(15),
+            );
+            resolved.unwrap_or_else(|| url.to_owned())
+        }
+        None => url.to_owned(),
+    }
 }
 
 /// Compare document URLs without query strings, fragments or a trailing slash.
@@ -803,6 +936,7 @@ fn browser_page(
         &["close", "--json"],
         std::time::Duration::from_secs(15),
     );
+    let target_url = browser_target_url(bsk, scope, browser, url);
     let started = std::time::Instant::now();
     let (exit, stdout, stderr) = bsk_command(
         bsk,
@@ -810,7 +944,7 @@ fn browser_page(
         browser,
         &[
             "open",
-            url,
+            &target_url,
             "--json",
             "--max-tokens",
             "20000",
@@ -856,6 +990,7 @@ fn browser_page(
     .and_then(|(_, stdout, _)| serde_json::from_str::<Value>(&stdout).ok())
     .and_then(|value| document_status(&value, &final_url));
     Ok(BrowserPage {
+        target_url,
         final_url,
         title: value["title"].as_str().unwrap_or("").to_owned(),
         text,
@@ -941,6 +1076,8 @@ fn platform_for_url(url: &str) -> &'static str {
         "instagram"
     } else if host == "tiktok.com" || host.ends_with(".tiktok.com") {
         "tiktok"
+    } else if host == "slack.com" || host.ends_with(".slack.com") {
+        "slack"
     } else {
         "unknown"
     }
@@ -1024,7 +1161,7 @@ pub(crate) async fn review_publish(
         let expected_status = publish.expected_status;
         let checked = tokio::task::spawn_blocking(move || {
             let page = browser_page(&bsk, &scope, browser.as_deref(), &url)?;
-            let url_ok = document_key(&page.final_url) == document_key(&url);
+            let url_ok = document_key(&page.final_url) == document_key(&page.target_url);
             let content_ok = page_contains.iter().all(|text| page.text.contains(text));
             let status_ok = page.status.is_none_or(|status| status == expected_status);
             Ok::<_, (&'static str, String)>((page, url_ok, content_ok, status_ok))
@@ -1033,6 +1170,7 @@ pub(crate) async fn review_publish(
         match checked {
             Ok(Ok((page, url_ok, content_ok, status_ok))) => {
                 let passed = url_ok && content_ok && status_ok;
+                check["verified_url"] = json!(page.target_url);
                 check["final_url"] = json!(page.final_url);
                 check["title"] = json!(page.title);
                 check["status"] = json!(page.status);
@@ -1699,6 +1837,44 @@ mod tests {
         );
         assert_eq!(published_entry(&json!({})), ("", "unknown"));
         assert_eq!(published_entry(&json!(42)), ("", "unknown"));
+    }
+
+    #[test]
+    fn slack_permalinks_resolve_to_the_verifiable_app_channel() {
+        assert_eq!(
+            slack_target(
+                "https://sales-enablement-all.slack.com/archives/C04UW3XGBQU/p1797467840x00002?thread_ts=1796236707.441359&cid=C04UW3XGBQU"
+            ),
+            Some(SlackTarget::Archive {
+                host: "sales-enablement-all.slack.com".into(),
+                channel: "C04UW3XGBQU".into(),
+            })
+        );
+        assert_eq!(
+            slack_target(
+                "https://sales-enablement-all.slack.com/messages/C012N3B6800/1797467975x00002?thread_ts=1794912743.377329"
+            ),
+            Some(SlackTarget::Archive {
+                host: "sales-enablement-all.slack.com".into(),
+                channel: "C012N3B6800".into(),
+            })
+        );
+        assert_eq!(
+            slack_target(
+                "https://app.slack.com/client/TLR3VDXN2/C011HFQDYEB/thread/C011HFQDYEB-1795533722.628289"
+            ),
+            Some(SlackTarget::App(
+                "https://app.slack.com/client/TLR3VDXN2/C011HFQDYEB".into()
+            ))
+        );
+        assert_eq!(
+            slack_target("https://www.linkedin.com/feed/update/urn:li:activity:1"),
+            None
+        );
+        assert_eq!(
+            platform_for_url("https://sales-enablement-all.slack.com/archives/C1/p1"),
+            "slack"
+        );
     }
 
     #[tokio::test]
