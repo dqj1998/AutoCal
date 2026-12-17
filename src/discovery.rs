@@ -582,8 +582,7 @@ pub(crate) async fn claim_candidates(
             .iter()
             .any(|key| event.extended_properties.private.contains_key(*key));
         let reclaimable_markers = revived
-            && event.extended_properties.private.get("autocal.claimant")
-                == Some(&config.claimant);
+            && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant);
         if has_markers && !reclaimable_markers {
             ledger.state(
                 &config.calendar_id,

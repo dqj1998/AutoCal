@@ -264,6 +264,7 @@ fn fixture() -> (tempfile::TempDir, Config, Ledger) {
         service: None,
         acceptance_window: None,
         handoff_regression: None,
+        backup: None,
         execution_mode: "trusted-account".into(),
         calendar_id: "tasks@example.com".into(),
         claimant: "test-machine".into(),

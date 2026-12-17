@@ -38,6 +38,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let ledger = Ledger::open(&config)?;
     crate::outbox::initialize(&ledger.gate)?;
     match args.as_slice() {
+        [backup, rest @ ..] if backup == "backup" => crate::backup::cli(rest, &config, &ledger),
         [outbox,retry,id,rest @ ..] if outbox=="outbox" && retry=="retry"=>{
             let operator=option(rest,"--operator")?;
             let reason=option(rest,"--reason")?;
@@ -303,7 +304,8 @@ fn doctor(config: &Config) -> Result<()> {
         "execution_mode":config.execution_mode,"configuration_valid":true,"projects":projects,
         "oauth":config.oauth.as_ref().map(|o|o.status().unwrap_or(json!({"configured":false}))),
         "live_release_gates":"see_deployment_receipt_Apple_Silicon_sleep_and_applicable_live_acceptance",
-        "production_services_modified":false,"free_bytes":free_bytes,"disk_admission_ready":free_bytes>=256*1024*1024})
+        "production_services_modified":false,"free_bytes":free_bytes,"disk_admission_ready":free_bytes>=256*1024*1024,
+        "calendar_backup":crate::backup::doctor_status(config)})
     );
     Ok(())
 }

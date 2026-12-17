@@ -923,6 +923,7 @@ mod tests {
             oauth: None,
             acceptance_window: None,
             handoff_regression: None,
+            backup: None,
             service: Some(crate::config::Service {
                 manual_only: false,
                 listen: "127.0.0.1:12345".parse().unwrap(),
