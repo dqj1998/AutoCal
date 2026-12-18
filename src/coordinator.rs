@@ -27,6 +27,11 @@ const BODY_LIMIT: usize = 1024 * 1024;
 // bounded to a small tail; this larger cap is a safety net for one large tool
 // result, not a reason to fetch the whole session.
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
+// A graceful stop must finish within this budget; otherwise the owned executor
+// is force-stopped and its lease released instead of blocking later runs.
+const QUIESCE_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_PAGE_LIMIT: usize = 100;
+const SESSION_PAGE_MAX: usize = 200;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Deserialize)]
@@ -231,7 +236,7 @@ fn supervised_identity(
     }
     app.supervisors
         .lock()
-        .map_err(|_| storage_fault())?
+        .map_err(storage_fault_detail)?
         .get(&project.directory)
         .map(|owner| Some((owner.pid(), owner.version().map(str::to_owned))))
         .ok_or(Fault(
@@ -336,19 +341,19 @@ async fn upstream(
         let owners = app.supervisors.clone();
         let target = project.clone();
         let launched = tokio::task::spawn_blocking(move || {
-            let gate = gate.lock().map_err(|_| storage_fault())?;
-            let mut owners = owners.lock().map_err(|_| storage_fault())?;
+            let gate = gate.lock().map_err(storage_fault_detail)?;
+            let mut owners = owners.lock().map_err(storage_fault_detail)?;
             if owners.contains_key(&target.directory) {
                 return Ok(false);
             }
             owners.insert(
                 target.directory.clone(),
-                launch(&target, &gate).map_err(|_| storage_fault())?,
+                launch(&target, &gate).map_err(storage_fault_detail)?,
             );
             Ok::<_, Fault>(true)
         })
         .await
-        .map_err(|_| storage_fault())??;
+        .map_err(storage_fault_detail)??;
         if launched {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
             loop {
@@ -454,22 +459,22 @@ async fn with_gate<T: Send + 'static>(
 ) -> std::result::Result<T, Fault> {
     let gate = app.gate.clone();
     tokio::task::spawn_blocking(move || {
-        let gate = gate.lock().map_err(|_| storage_fault())?;
+        let gate = gate.lock().map_err(storage_fault_detail)?;
         observed_now(&gate)?;
         action(&gate)
     })
     .await
-    .map_err(|_| storage_fault())?
+    .map_err(storage_fault_detail)?
 }
 
 fn observed_now(gate: &Gate) -> std::result::Result<i64, Fault> {
     match crate::clock::sample() {
         Ok(sample) => {
-            gate.observe_time(&sample).map_err(|_| storage_fault())?;
+            gate.observe_time(&sample).map_err(storage_fault_detail)?;
             Ok(sample.wall_ms)
         }
         Err(_) => {
-            gate.fault_clock().map_err(|_| storage_fault())?;
+            gate.fault_clock().map_err(storage_fault_detail)?;
             // A latched fault requests stop for every in-flight run regardless of its UTC deadline.
             Ok(0)
         }
@@ -481,6 +486,28 @@ fn storage_fault() -> Fault {
         StatusCode::SERVICE_UNAVAILABLE,
         "durable lifecycle storage unavailable",
     )
+}
+
+static LAST_STORAGE_DETAIL: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+    std::sync::Mutex::new(None);
+
+/// Preserve the underlying storage/SQLite/clock error for diagnostics while
+/// keeping the stable public fault code. Details are bounded and never include
+/// credentials or event text.
+fn storage_fault_detail(error: impl std::fmt::Display) -> Fault {
+    let detail: String = error.to_string().chars().take(400).collect();
+    eprintln!("AutoCal durable lifecycle storage detail: {detail}");
+    if let Ok(mut slot) = LAST_STORAGE_DETAIL.lock() {
+        *slot = Some((std::time::Instant::now(), detail));
+    }
+    storage_fault()
+}
+
+fn take_storage_detail() -> Option<String> {
+    let mut slot = LAST_STORAGE_DETAIL.lock().ok()?;
+    slot.take()
+        .filter(|(at, _)| at.elapsed() <= std::time::Duration::from_secs(5))
+        .map(|(_, detail)| detail)
 }
 
 async fn reserve(
@@ -495,7 +522,7 @@ async fn reserve(
     with_gate(app, move |gate| {
         match gate
             .acquire_run(&directory, &alias, &session, now_ms()?)
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
         {
             // Dropping the receipt does not release the durable lease.
             Admission::Acquired(_) => Ok(true),
@@ -534,7 +561,7 @@ async fn handle(
         let directory = project.directory.clone();
         return Ok(Json(
             with_gate(&app, move |gate| {
-                gate.inspect(&directory).map_err(|_| storage_fault())
+                gate.inspect(&directory).map_err(storage_fault_detail)
             })
             .await?,
         )
@@ -546,7 +573,7 @@ async fn handle(
             && !app
                 .supervisors
                 .lock()
-                .map_err(|_| storage_fault())?
+                .map_err(storage_fault_detail)?
                 .contains_key(&project.directory);
         if !dormant {
             let (_, info) = upstream(&app, project, Method::GET, "/api/info", Bytes::new()).await?;
@@ -557,13 +584,13 @@ async fn handle(
         } else {
             app.supervisors
                 .lock()
-                .map_err(|_| storage_fault())?
+                .map_err(storage_fault_detail)?
                 .get(&project.directory)
                 .and_then(|owner| owner.version().map(str::to_owned))
         };
         let directory = project.directory.clone();
         let state = with_gate(&app, move |gate| {
-            gate.inspect(&directory).map_err(|_| storage_fault())
+            gate.inspect(&directory).map_err(storage_fault_detail)
         })
         .await?;
         return Ok(Json(json!({
@@ -673,7 +700,7 @@ async fn handle(
             .as_ref()
             .and_then(|config| config.handoff_regression.as_ref())
     {
-        let value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+        let value: Value = serde_json::from_slice(&body).map_err(storage_fault_detail)?;
         regression
             .manual(
                 &alias,
@@ -692,7 +719,7 @@ async fn handle(
             .as_ref()
             .and_then(|config| config.acceptance_window.as_ref())
     {
-        let value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+        let value: Value = serde_json::from_slice(&body).map_err(storage_fault_detail)?;
         window
             .manual(
                 &alias,
@@ -718,7 +745,7 @@ async fn handle(
         let generation = app
             .supervisors
             .lock()
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
             .get(&project.directory)
             .ok_or_else(storage_fault)?
             .generation()
@@ -726,13 +753,13 @@ async fn handle(
         if acquired {
             with_gate(&app, move |gate| {
                 gate.bind_generation(&generation, &directory)
-                    .map_err(|_| storage_fault())
+                    .map_err(storage_fault_detail)
             })
             .await?;
         } else {
             let run = with_gate(&app, move |gate| {
                 gate.generation_run(&generation)
-                    .map_err(|_| storage_fault())
+                    .map_err(storage_fault_detail)
             })
             .await?;
             if !run.is_some_and(|(run, _)| run.session == session) {
@@ -748,13 +775,12 @@ async fn handle(
         let session = session.clone();
         with_gate(&app, move |gate| {
             gate.request_stop(&directory, &session)
-                .map_err(|_| storage_fault())
+                .map_err(storage_fault_detail)
         })
         .await?;
     }
     if project.supervisor.is_some() && action == Operation::Prompt {
-        let sessions = data(&app, project, "/api/session").await?;
-        let sessions = array(&sessions)?;
+        let sessions = all_sessions(&app, project).await?;
         let active = data(&app, project, "/api/session/active").await?;
         let inbox = data(&app, project, &format!("/api/session/{session}/inbox")).await?;
         let directory = session_directory(&app, project, &session).await?;
@@ -775,7 +801,7 @@ async fn handle(
             .as_ref()
             .ok_or_else(storage_fault)?
             .mcp_servers;
-        if !known_sessions(&app, project, sessions, Some(&session)).await?
+        if !known_sessions(&app, project, &sessions, Some(&session)).await?
             || !active.as_object().is_some_and(|active| active.is_empty())
             || !array(&inbox)?.is_empty()
             || !array(&shells)?.is_empty()
@@ -796,14 +822,14 @@ async fn handle(
         let result=with_gate(&app,move|gate|{
             gate.connection().query_row(
                 "SELECT s.result FROM known_sessions k JOIN scheduled_runs s ON s.run_id=k.run_id WHERE k.session=?1 AND s.result IS NOT NULL",
-                [target],|row|row.get::<_,String>(0)).optional().map_err(|_|storage_fault())
+                [target],|row|row.get::<_,String>(0)).optional().map_err(storage_fault_detail)
         }).await?;
         if let Some(result) = result {
-            let result: Value = serde_json::from_str(&result).map_err(|_| storage_fault())?;
+            let result: Value = serde_json::from_str(&result).map_err(storage_fault_detail)?;
             if result["session_id"] != session {
                 return Err(storage_fault());
             }
-            let mut value: Value = serde_json::from_slice(&body).map_err(|_| storage_fault())?;
+            let mut value: Value = serde_json::from_slice(&body).map_err(storage_fault_detail)?;
             value["text"] = json!(crate::handoff::prompt(
                 value["text"].as_str().ok_or_else(storage_fault)?,
                 &result
@@ -833,7 +859,7 @@ async fn handle(
                 },
             )
         }
-        .map_err(|_| storage_fault())
+        .map_err(storage_fault_detail)
     })
     .await?;
     let (status, bytes) = result?;
@@ -853,14 +879,14 @@ async fn handle(
         let generation = app
             .supervisors
             .lock()
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
             .get(&project.directory)
             .ok_or_else(storage_fault)?
             .generation()
             .to_owned();
         with_gate(&app, move |gate| {
             gate.generation_submission(&generation, &inbox)
-                .map_err(|_| storage_fault())
+                .map_err(storage_fault_detail)
         })
         .await?;
     }
@@ -879,7 +905,7 @@ async fn handle(
 async fn expire(app: &App) -> std::result::Result<(), Fault> {
     let runs = with_gate(app, |gate| {
         gate.claim_expired(observed_now(gate)?)
-            .map_err(|_| storage_fault())
+            .map_err(storage_fault_detail)
     })
     .await?;
     for run in runs {
@@ -934,7 +960,7 @@ async fn expire(app: &App) -> std::result::Result<(), Fault> {
         };
         with_gate(app, move |gate| {
             gate.stop_result(&run.repository, &run.session, acknowledged)
-                .map_err(|_| storage_fault())
+                .map_err(storage_fault_detail)
         })
         .await?;
     }
@@ -1007,7 +1033,7 @@ async fn session_directory(
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|_| storage_fault())
+            .map_err(storage_fault_detail)
     })
     .await?;
     Ok(stored
@@ -1053,7 +1079,7 @@ async fn known_sessions(
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|_| storage_fault())?;
+                .map_err(storage_fault_detail)?;
             if directory != expected && repository.as_deref() != Some(directory.as_str()) {
                 return Ok(false);
             }
@@ -1084,6 +1110,89 @@ async fn close_shells(app: &App, project: &Project, query: &str) -> std::result:
     Ok(())
 }
 
+/// Fetches the complete session list, following the executor's opaque cursor
+/// pagination. Older/single-page executors simply omit `cursor.next`.
+async fn all_sessions(app: &App, project: &Project) -> std::result::Result<Vec<Value>, Fault> {
+    let mut sessions = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_cursors = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..SESSION_PAGE_MAX {
+        let mut url = reqwest::Url::parse("http://127.0.0.1/api/session").expect("literal URL");
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &SESSION_PAGE_LIMIT.to_string());
+            if let Some(cursor) = &cursor {
+                query.append_pair("cursor", cursor);
+            }
+        }
+        let path = format!("/api/session?{}", url.query().unwrap_or(""));
+        let (_, bytes) = upstream(app, project, Method::GET, &path, Bytes::new()).await?;
+        let envelope = json_response(&bytes)?;
+        let page = envelope["data"]
+            .as_array()
+            .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid session list"))?;
+        for item in page {
+            let id = item_id(item)?.to_owned();
+            if seen_ids.insert(id) {
+                sessions.push(item.clone());
+            }
+        }
+        let next = envelope
+            .get("cursor")
+            .and_then(|cursor| {
+                cursor
+                    .get("next")
+                    .and_then(Value::as_str)
+                    .or_else(|| cursor.as_str())
+            })
+            .filter(|next| !next.is_empty())
+            .map(str::to_owned);
+        match next {
+            None => return Ok(sessions),
+            Some(next) if !seen_cursors.insert(next.clone()) => return Ok(sessions),
+            Some(next) => cursor = Some(next),
+        }
+    }
+    Err(Fault(
+        StatusCode::BAD_GATEWAY,
+        "session pagination limit exceeded",
+    ))
+}
+
+/// Resolves the location that belongs to this stop. A named session uses its
+/// known workspace; shutdown/early-failure stops use the active coordinator
+/// run's workspace when present, falling back to the project directory.
+async fn target_session_directory(
+    app: &App,
+    project: &Project,
+    session: Option<&str>,
+) -> std::result::Result<PathBuf, Fault> {
+    if let Some(session) = session {
+        return session_directory(app, project, session).await;
+    }
+    let repository = project
+        .directory
+        .to_str()
+        .ok_or_else(storage_fault)?
+        .to_owned();
+    let active = with_gate(app, move |gate| {
+        gate.connection()
+            .query_row(
+                "SELECT session FROM coordinator_runs WHERE repository = ?1",
+                [repository],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_fault_detail)
+    })
+    .await?;
+    if let Some(active) = active.filter(|session| !session.is_empty()) {
+        return session_directory(app, project, &active).await;
+    }
+    Ok(project.directory.clone())
+}
+
 async fn quiesce(
     app: &App,
     project: &Project,
@@ -1091,15 +1200,27 @@ async fn quiesce(
 ) -> std::result::Result<(), Fault> {
     let (_, info) = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await?;
     check_info(app, project, &info)?;
-    let sessions = data(app, project, "/api/session").await?;
-    let sessions = array(&sessions)?;
-    if !known_sessions(app, project, sessions, session).await? {
+    let sessions = all_sessions(app, project).await?;
+    if !known_sessions(app, project, &sessions, session).await? {
         return Err(Fault(
             StatusCode::CONFLICT,
             "unknown executor session; generation retained",
         ));
     }
-    'sessions: for item in sessions {
+    let target = target_session_directory(app, project, session).await?;
+    let target_text = target.to_str().ok_or_else(storage_fault)?;
+    // Only sessions in this stop's workspace can hold live work for this
+    // generation. Historical sessions from other workspaces must not be booted
+    // or queried; on a large runtime they are the slow path that times out.
+    let relevant: Vec<Value> = sessions
+        .iter()
+        .filter(|item| {
+            item["location"]["directory"].as_str() == Some(target_text)
+                || session.is_some_and(|id| item["id"] == id)
+        })
+        .cloned()
+        .collect();
+    'sessions: for item in &relevant {
         let id = item_id(item)?;
         let Some(inbox) = data_gone(app, project, &format!("/api/session/{id}/inbox")).await?
         else {
@@ -1138,10 +1259,7 @@ async fn quiesce(
             return Err(fault);
         }
     }
-    let query = match session {
-        Some(session) => location_query(&session_directory(app, project, session).await?),
-        None => location_query(&project.directory),
-    };
+    let query = location_query(&target);
     close_shells(app, project, &query).await?;
     let mcp = data_gone(app, project, &format!("/api/mcp?{query}"))
         .await?
@@ -1175,7 +1293,7 @@ async fn quiesce(
             .as_object()
             .ok_or(Fault(StatusCode::BAD_GATEWAY, "invalid active sessions"))?;
         let mut empty = active.is_empty();
-        for item in sessions {
+        for item in &relevant {
             let id = item_id(item)?;
             let Some(inbox) = data_gone(app, project, &format!("/api/session/{id}/inbox")).await?
             else {
@@ -1213,32 +1331,58 @@ async fn quiesce(
     ))
 }
 
+fn note_forced_release(app: &App, project: &Project, reason: &str) {
+    if let Some(config) = &app.schedule {
+        crate::ops::log_detail(config, "lease_forced_release_after_stop_failure", reason);
+    }
+    eprintln!(
+        "AutoCal quiesce failed for {} ({reason}); forcing owned executor stop and lease release",
+        project.directory.display()
+    );
+}
+
 async fn rotate(
     app: &App,
     project: &Project,
     session: Option<&str>,
     restart: bool,
+    force_after_quiesce_failure: bool,
 ) -> std::result::Result<(), Fault> {
     if app.schedule.is_some()
         && !app
             .supervisors
             .lock()
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
             .contains_key(&project.directory)
     {
         return Ok(());
     }
-    quiesce(app, project, session).await?;
+    let quiesce_failure =
+        match tokio::time::timeout(QUIESCE_TIMEOUT, quiesce(app, project, session)).await {
+            Ok(Ok(())) => None,
+            Ok(Err(fault)) => Some(fault),
+            Err(_) => Some(Fault(StatusCode::GATEWAY_TIMEOUT, "quiesce_timed_out")),
+        };
+    if let Some(fault) = &quiesce_failure {
+        if !force_after_quiesce_failure {
+            return Err(Fault(fault.0, fault.1));
+        }
+        // Graceful API quiescence failed or timed out. The supervisor still owns
+        // the entire process group, so force-stop it, verify absence and release
+        // the lease instead of blocking every later run for this repository.
+        note_forced_release(app, project, fault.1);
+    }
+    let forced_reason = quiesce_failure.map(|fault| fault.1.to_owned());
     let restart = restart && app.schedule.is_none();
     let gate = app.gate.clone();
     let supervisor = app.supervisors.clone();
     let project = project.clone();
     tokio::task::spawn_blocking(move || {
-        let gate = gate.lock().map_err(|_| storage_fault())?;
-        let mut slot = supervisor.lock().map_err(|_| storage_fault())?;
+        let gate = gate.lock().map_err(storage_fault_detail)?;
+        let mut slot = supervisor.lock().map_err(storage_fault_detail)?;
         let owner = slot.get_mut(&project.directory).ok_or_else(storage_fault)?;
         gate.generation_quiescent(owner.generation())
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         let proof = owner.stop(&gate).map_err(|error| {
             // Keep the exact reason: the operator-visible fault string is stable,
             // so without this line a quarantined lease has no diagnosable cause.
@@ -1251,19 +1395,32 @@ async fn rotate(
                 "owned stop unverified; lease retained",
             )
         })?;
+        let proof = if let Some(reason) = forced_reason {
+            let mut evidence: Value =
+                serde_json::from_str(&proof.evidence).unwrap_or_else(|_| json!({}));
+            evidence["forced_release_after_quiesce_failure"] = json!(true);
+            evidence["quiesce_failure"] = json!(reason);
+            crate::supervisor::Stopped {
+                generation: proof.generation,
+                repository: proof.repository,
+                evidence: evidence.to_string(),
+            }
+        } else {
+            proof
+        };
         gate.finish_generation(&proof)
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         slot.remove(&project.directory);
         if restart {
             slot.insert(
                 project.directory.clone(),
-                launch(&project, &gate).map_err(|_| storage_fault())?,
+                launch(&project, &gate).map_err(storage_fault_detail)?,
             );
         }
         Ok(())
     })
     .await
-    .map_err(|_| storage_fault())?
+    .map_err(storage_fault_detail)?
 }
 
 async fn reconcile(app: Arc<App>) -> std::result::Result<(), Fault> {
@@ -1300,18 +1457,31 @@ async fn reconcile(app: Arc<App>) -> std::result::Result<(), Fault> {
             first_error = Some(fault);
         }
     }
-    if let Some(fault) = first_error {
-        return Err(fault);
-    }
     if app
         .schedule
         .as_ref()
         .is_some_and(|config| !config.service.as_ref().is_some_and(|s| s.manual_only))
     {
-        execution::admit(&app).await?;
-        execution::healthy(&app).await?;
+        if let Err(fault) = execution::disk_maintenance(&app).await
+            && let Some(config) = &app.schedule
+        {
+            crate::ops::log_detail(config, "disk_maintenance_failed", fault.1);
+        }
+        if let Err(fault) = execution::admit(&app).await
+            && first_error.is_none()
+        {
+            first_error = Some(fault);
+        }
+        if let Err(fault) = execution::healthy(&app).await
+            && first_error.is_none()
+        {
+            first_error = Some(fault);
+        }
     }
-    Ok(())
+    match first_error {
+        Some(fault) => Err(fault),
+        None => Ok(()),
+    }
 }
 
 async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<(), Fault> {
@@ -1320,8 +1490,8 @@ async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<
     let repository = project.directory.clone();
     let app_schedule = app.schedule.is_some();
     let run = tokio::task::spawn_blocking(move || {
-        let gate = gate.lock().map_err(|_| storage_fault())?;
-        let mut owner = owner.lock().map_err(|_| storage_fault())?;
+        let gate = gate.lock().map_err(storage_fault_detail)?;
+        let mut owner = owner.lock().map_err(storage_fault_detail)?;
         let Some(owner) = owner.get_mut(&repository) else {
             return if app_schedule {
                 Ok(None)
@@ -1329,14 +1499,14 @@ async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<
                 Err(storage_fault())
             };
         };
-        owner.observe(&gate).map_err(|_| storage_fault())?;
+        owner.observe(&gate).map_err(storage_fault_detail)?;
         gate.claim_expired(observed_now(&gate)?)
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         gate.generation_run(owner.generation())
-            .map_err(|_| storage_fault())
+            .map_err(storage_fault_detail)
     })
     .await
-    .map_err(|_| storage_fault())??;
+    .map_err(storage_fault_detail)??;
     if let Some((run, inbox)) = run {
         if app.schedule.is_some()
             && execution::reconcile(app, project, &run, inbox.as_deref()).await?
@@ -1355,7 +1525,7 @@ async fn reconcile_project(app: &App, project: &Project) -> std::result::Result<
             false
         };
         if run.stop_requested || completed {
-            rotate(app, project, Some(&run.session), true).await?;
+            rotate(app, project, Some(&run.session), true, false).await?;
         }
     }
     Ok(())
@@ -1462,10 +1632,22 @@ fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
                     interval.tick().await;
                     if watchdog_stopping.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     if let Err(fault)=reconcile(watchdog_app.clone()).await {
+                        let detail = if fault.1 == "durable lifecycle storage unavailable" {
+                            take_storage_detail()
+                                .map(|cause| format!("{}: {cause}", fault.1))
+                                .unwrap_or_else(|| fault.1.to_owned())
+                        } else {
+                            fault.1.to_owned()
+                        };
                         eprintln!("M0 lifecycle reconciliation failed; uncertain leases remain blocked");
-                        eprintln!("AutoCal lifecycle reason: {}",fault.1);
-                        if let Some(config)=&watchdog_app.schedule {crate::ops::log_detail(config,"lifecycle_reconciliation_failed_lease_retained",fault.1);}
-                        let _=execution::fault(&watchdog_app).await;
+                        eprintln!("AutoCal lifecycle reason: {detail}");
+                        if let Some(config)=&watchdog_app.schedule {crate::ops::log_detail(config,"lifecycle_reconciliation_failed_lease_retained",&detail);}
+                        // Only a failure of the shared durability/clock substrate
+                        // can invalidate every active run. A single project's or
+                        // candidate's error must not quarantine healthy runs.
+                        if matches!(fault.1,"durable lifecycle storage unavailable"|"wall clock unavailable") {
+                            let _=execution::fault(&watchdog_app).await;
+                        }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -1494,7 +1676,7 @@ fn run_app(listen: SocketAddr, app: Arc<App>) -> Result<()> {
             let mut seen=std::collections::BTreeSet::new();
             for project in app.projects.values().filter(|project| project.supervisor.is_some()) {
                 if !seen.insert(project.directory.clone()) {continue;}
-                if let Err(fault) = rotate(&app, project, None, false).await {
+                if let Err(fault) = rotate(&app, project, None, false, false).await {
                     eprintln!(
                         "M0 shutdown unverified for {} ({}): generation and lease remain quarantined",
                         project.directory.display(),
@@ -1578,6 +1760,171 @@ mod tests {
         assert_eq!(
             state["run"]["reason"],
             "interrupt_acknowledged_stop_unverified"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn quiesce_only_queries_target_location_sessions_across_pagination() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("project");
+        fs::create_dir_all(directory.join(".git")).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let target_directory = temporary.path().join("workspaces/target");
+        let other_directory = temporary.path().join("workspaces/old");
+        fs::create_dir_all(&target_directory).unwrap();
+        fs::create_dir_all(&other_directory).unwrap();
+        let target_dir = target_directory.clone();
+        let other_dir = other_directory.clone();
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let target_interrupts = Arc::new(AtomicUsize::new(0));
+        let old_hits_inbox = old_hits.clone();
+        let old_hits_permission = old_hits.clone();
+        let old_hits_interrupt = old_hits.clone();
+        let target_interrupts_handler = target_interrupts.clone();
+        let executor = Router::new()
+            .route(
+                "/api/info",
+                axum::routing::get(|| async { Json(json!({ "version": "2.4.3" })) }),
+            )
+            .route(
+                "/api/session",
+                axum::routing::get(move |request: Request| {
+                    let target_dir = target_dir.clone();
+                    let other_dir = other_dir.clone();
+                    async move {
+                        let cursor = request.uri().query().unwrap_or("");
+                        if cursor.contains("cursor=page-2") {
+                            Json(json!({
+                                "data": [{
+                                    "id": "ses_target",
+                                    "location": { "directory": target_dir }
+                                }],
+                                "cursor": { "previous": "page-1", "next": null }
+                            }))
+                        } else {
+                            Json(json!({
+                                "data": [{
+                                    "id": "ses_old",
+                                    "location": { "directory": other_dir }
+                                }],
+                                "cursor": { "previous": null, "next": "page-2" }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_old/inbox",
+                axum::routing::get(move || {
+                    let hits = old_hits_inbox.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "data": [] }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_old/permission",
+                axum::routing::get(move || {
+                    let hits = old_hits_permission.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "data": [] }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_old/interrupt",
+                axum::routing::post(move || {
+                    let hits = old_hits_interrupt.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_target/inbox",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/session/ses_target/permission",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/session/ses_target/interrupt",
+                axum::routing::post(move || {
+                    let count = target_interrupts_handler.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/active",
+                axum::routing::get(|| async { Json(json!({ "data": {} })) }),
+            )
+            .route(
+                "/api/shell",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/mcp",
+                axum::routing::get(|| async { Json(json!({ "data": [] })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, executor).await.unwrap() });
+        let gateway = serde_json::from_value(json!({
+            "execution_mode": "trusted-account", "listen": "127.0.0.1:0",
+            "token": "synthetic-coordinator-token-32-characters",
+            "state_directory": temporary.path().join("state"),
+            "projects": { "demo": {
+                "directory": directory, "executor_url": origin,
+                "executor_password": "synthetic-password"
+            }}
+        }))
+        .unwrap();
+        let schedule = serde_json::from_value(json!({
+            "execution_mode": "trusted-account", "calendar_id": "fixture@example.com",
+            "claimant": "fixture", "state_directory": temporary.path().join("state"),
+            "allowed_writers": ["writer@example.com"],
+            "projects": { "demo": {
+                "directory": directory, "verification_version": "direct-v1", "verification": []
+            }}
+        }))
+        .unwrap();
+        let (_, app) = prepare_service(gateway, Some(schedule)).unwrap();
+        {
+            let gate = app.gate.lock().unwrap();
+            gate.connection()
+                .execute(
+                    "INSERT INTO known_sessions VALUES(?1,?2,?3)",
+                    ["ses_old", other_directory.to_str().unwrap(), "run-old"],
+                )
+                .unwrap();
+            gate.connection()
+                .execute(
+                    "INSERT INTO known_sessions VALUES(?1,?2,?3)",
+                    [
+                        "ses_target",
+                        target_directory.to_str().unwrap(),
+                        "run-target",
+                    ],
+                )
+                .unwrap();
+        }
+        let project = app.projects.get("demo").unwrap();
+        quiesce(&app, project, Some("ses_target")).await.unwrap();
+        assert_eq!(target_interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            old_hits.load(Ordering::SeqCst),
+            0,
+            "historical sessions outside the stop location must not be touched"
         );
         server.abort();
         let _ = server.await;

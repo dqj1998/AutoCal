@@ -121,6 +121,20 @@ pub(crate) fn summary(result: &Value) -> String {
     } else {
         String::new()
     };
+    let result_summary = result["result_summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            const LIMIT: usize = 1200;
+            let body = if utf16_len(text) > LIMIT {
+                format!("{}…", truncate_utf16(text, LIMIT - 1))
+            } else {
+                text.to_owned()
+            };
+            format!("Result summary:\n{body}\n")
+        })
+        .unwrap_or_default();
     let preflight_line = result["preflight"]
         .as_array()
         .and_then(|checks| checks.iter().find(|check| check["passed"] != true))
@@ -146,7 +160,7 @@ pub(crate) fn summary(result: &Value) -> String {
         })
         .unwrap_or_default();
     format!(
-        "AutoCal {}\nTask: {task}\nRun: {run}\nProject: {project}\nReason: {}\nChecks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.{published}{unpublished}{preflight_line}\n{handoff}",
+        "AutoCal {}\nTask: {task}\nRun: {run}\nProject: {project}\nReason: {}\n{result_summary}Checks: {}\nGit committed files: {}; worktree files: {}; untracked: {}. Attribution unconfirmed.\nUsage/cost: unknown (not zero); no hard spending cap.{published}{unpublished}{preflight_line}\n{handoff}",
         result["status"].as_str().unwrap_or("NEEDS_REVIEW"),
         result["reason"].as_str().unwrap_or("unknown"),
         result["checks"].as_array().map_or(0, Vec::len),
@@ -1096,6 +1110,33 @@ mod tests {
         document.document = true;
         assert_eq!(parts(&[document])[0]["method"], "sendDocument");
     }
+    #[test]
+    fn result_summary_is_included_and_bounded() {
+        let result = json!({
+            "run_id": "run-1",
+            "status": "UNVERIFIED",
+            "reason": "free_text_requirements_not_fully_covered",
+            "project": "demo",
+            "session_id": "ses_1",
+            "stop_verified": true,
+            "checks": [{"exit": 0}],
+            "git": {"committed": {"files": 0}, "worktree": {"files": 0}, "untracked": 0},
+            "result_summary": "结算链路 OK\nPASS 1"
+        });
+        let text = summary(&result);
+        assert!(text.contains("Reason: free_text_requirements_not_fully_covered\nResult summary:\n结算链路 OK\nPASS 1\nChecks: 1\n"));
+        let mut long = result;
+        long["result_summary"] = json!("x".repeat(3000));
+        let text = summary(&long);
+        assert!(text.contains("Result summary:\nx"));
+        assert!(text.contains('…'));
+        assert!(text.encode_utf16().count() < 4096);
+
+        let mut empty = long.clone();
+        empty["result_summary"] = json!("  ");
+        assert!(!summary(&empty).contains("Result summary"));
+    }
+
     #[test]
     fn progress_report_updated_time_uses_japan_standard_time() {
         let report = progress_report(

@@ -75,7 +75,12 @@ const server = createServer(async (request, response) => {
   if (!session) return reply({}, 404);
   if (url.pathname.endsWith("/message")) return reply({ data: [...session.messages].reverse() });
   if (url.pathname.endsWith("/permission") || url.pathname.endsWith("/inbox")) return reply({ data: [] });
-  if (url.pathname.endsWith("/interrupt")) { await stop(); return reply({ interrupted: true }); }
+  if (url.pathname.endsWith("/interrupt")) {
+    const quiesceFailure = session.messages.some((message) =>
+      message.type === "user" && message.text.includes("fixture quiesce failure"));
+    if (quiesceFailure) return reply({ error: "synthetic interrupt failure" }, 500);
+    await stop(); return reply({ interrupted: true });
+  }
   if (url.pathname.endsWith("/prompt")) {
     state.prompts++;
     const text = JSON.parse(body).text;
