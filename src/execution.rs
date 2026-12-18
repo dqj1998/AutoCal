@@ -11,6 +11,12 @@ const PREPARATION_RECOVERY_TIMEOUT_MS: i64 = 120_000;
 const DISPATCH_DELIVERY_GRACE_MS: i64 = 5_000;
 const DISPATCH_RECOVERY_TIMEOUT_MS: i64 = 120_000;
 const VERIFYING_STALE_MS: i64 = 600_000;
+/// How many times the finalizer may reopen the same session to wait for
+/// shell commands the model abandoned at the end of its turn.
+const MAX_BACKGROUND_CONTINUATIONS: usize = 3;
+/// How long to wait after an accepted continuation prompt for the resumed
+/// turn to produce a new terminal idle before falling back to terminating it.
+const BACKGROUND_CONTINUATION_GRACE_MS: i64 = 60_000;
 
 static FIXTURE_FAULT_FIRED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
     std::sync::Mutex::new(None);
@@ -929,7 +935,7 @@ fn prompt_text(
     workspace: &Path,
 ) -> String {
     let mut text = format!(
-        "AutoCal run {run}. Work only on this registered project. Do not daemonize or leave background work. Do not send notifications or calendar requests. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
+        "AutoCal run {run}. Work only on this registered project. Do not send notifications or calendar requests. Long-running commands: the shell tool moves commands to the background after its foreground timeout (often 10 minutes); ending your turn does NOT wait for them. AutoCal treats your final reply as the end of the run and will terminate any shell still running for this workspace. Never emit a final reply while a long command is still running. Either keep waiting in the current turn with foreground waits shorter than the shell timeout (e.g. <=540 seconds) until it finishes, or run it detached (e.g. launchctl submit / nohup with log redirection) and keep polling its log or exit status in the current turn until it completes. Do not leave background work running when you finish. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
         instruction.summary,
         instruction.text,
         run_directory.join("incoming").display()
@@ -2322,11 +2328,11 @@ pub(super) async fn reconcile(
         if !active.as_object().is_some_and(|v| v.is_empty()) || !array(&pending)?.is_empty() {
             return Ok(true);
         }
-        // The turn is over, so any shell still registered for this workspace is
-        // abandoned background work (forbidden by the run contract). Waiting for
-        // it can block finalization forever, e.g. a grep left running over a
-        // large tree. Terminate it, keep the evidence and verify the delivered
-        // work instead of holding the lease open indefinitely.
+        // The turn is over while shell commands are still registered for this
+        // workspace. The model may simply have ended its turn after a long
+        // command was moved to the background. Give the same session a bounded
+        // chance to resume and wait for those commands before treating them as
+        // abandoned background work and terminating them.
         let shells = data_gone(
             app,
             project,
@@ -2335,18 +2341,14 @@ pub(super) async fn reconcile(
         .await?
         .unwrap_or_else(|| json!([]));
         let shells = array(&shells)?;
+        if !shells.is_empty()
+            && background_shells_exhausted(app, project, run, &terminal, shells, &mut evidence)
+                .await?
+        {
+            return Ok(true);
+        }
         if !shells.is_empty() {
-            let leftover: Vec<Value> = shells
-                .iter()
-                .map(|shell| {
-                    json!({
-                        "id": shell["id"],
-                        "command": shell["command"],
-                        "pid": shell["pid"],
-                        "started_ms": shell["time"]["started"]
-                    })
-                })
-                .collect();
+            let leftover: Vec<Value> = shells.iter().map(shell_evidence).collect();
             close_shells(app, project, &location_query(&workspace)).await?;
             evidence["leftover_shells"] = json!(leftover);
             save(app, &run.run_id, "EXECUTING", &evidence).await?;
@@ -2487,6 +2489,147 @@ pub(super) async fn reconcile(
     )
     .await?;
     Ok(true)
+}
+
+fn shell_evidence(shell: &Value) -> Value {
+    json!({
+        "id": shell["id"],
+        "command": shell["command"],
+        "pid": shell["pid"],
+        "started_ms": shell["time"]["started"]
+    })
+}
+
+fn terminal_identity(terminal: &Value) -> String {
+    terminal["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "created:{}",
+                terminal["time"]["created"].as_i64().unwrap_or(0)
+            )
+        })
+}
+
+fn background_continuation_text(run: &str, shells: &[Value]) -> String {
+    let mut listed = Vec::new();
+    for shell in shells.iter().take(5) {
+        let id = shell["id"].as_str().unwrap_or("unknown");
+        let command: String = shell["command"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(160)
+            .collect();
+        if command.is_empty() {
+            listed.push(id.to_owned());
+        } else {
+            listed.push(format!("{id} ({command})"));
+        }
+    }
+    format!(
+        "AutoCal continuation for {run}: your previous turn ended while {} shell command(s) are still running in this workspace: {}. Do not end this turn while they are running: wait for them to finish in this turn using foreground waits shorter than 540 seconds or by polling their output logs, then complete the original task and report. If they failed, report the failure. Do not leave background work running when you finish.",
+        shells.len(),
+        listed.join(", ")
+    )
+}
+
+/// Returns Ok(true) when the finalizer decided to wait (a continuation prompt
+/// was submitted for this terminal idle, or a previously submitted one is
+/// still within its grace window). Returns Ok(false) when the shells must be
+/// treated as abandoned and terminated.
+async fn background_shells_exhausted(
+    app: &App,
+    project: &Project,
+    run: &crate::gate::Run,
+    terminal: &Value,
+    shells: &[Value],
+    evidence: &mut Value,
+) -> std::result::Result<bool, Fault> {
+    let terminal_id = terminal_identity(terminal);
+    let now = now_ms()?;
+    let previous = evidence["background_continuations"]
+        .as_array()
+        .and_then(|items| items.last())
+        .cloned();
+    if let Some(previous) = previous
+        && previous["terminal_id"].as_str() == Some(terminal_id.as_str())
+    {
+        if previous.get("error").is_some() {
+            return Ok(false);
+        }
+        let at = previous["at_ms"].as_i64().unwrap_or(0);
+        if now.saturating_sub(at) < BACKGROUND_CONTINUATION_GRACE_MS {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let attempts = evidence["background_continuations"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    if attempts >= MAX_BACKGROUND_CONTINUATIONS {
+        if let Some(config) = &app.schedule {
+            crate::ops::log_detail(
+                config,
+                "background_work_continuation_exhausted",
+                &format!("{}:{terminal_id}", run.run_id),
+            );
+        }
+        return Ok(false);
+    }
+    let text = background_continuation_text(&run.run_id, shells);
+    let submitted = upstream(
+        app,
+        project,
+        Method::POST,
+        &format!("/api/session/{}/prompt", run.session),
+        Bytes::from(json!({"text": text, "delivery": "queue"}).to_string()),
+    )
+    .await;
+    let prompt_id = submitted
+        .and_then(|(_, bytes)| json_response(&bytes))
+        .ok()
+        .and_then(|value| {
+            value["data"]["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+        });
+    let entry = match &prompt_id {
+        Some(prompt_id) => json!({
+            "terminal_id": terminal_id,
+            "prompt_id": prompt_id,
+            "shells": shells.iter().map(shell_evidence).collect::<Vec<_>>(),
+            "at_ms": now,
+        }),
+        None => json!({
+            "terminal_id": terminal_id,
+            "error": "resume_prompt_failed",
+            "shells": shells.iter().map(shell_evidence).collect::<Vec<_>>(),
+            "at_ms": now,
+        }),
+    };
+    if !evidence["background_continuations"].is_array() {
+        evidence["background_continuations"] = json!([]);
+    }
+    if let Some(items) = evidence["background_continuations"].as_array_mut() {
+        items.push(entry);
+    }
+    save(app, &run.run_id, "EXECUTING", evidence).await?;
+    if let Some(prompt_id) = prompt_id {
+        if let Some(config) = &app.schedule {
+            crate::ops::log_detail(
+                config,
+                "background_work_continuation",
+                &format!("{}:{prompt_id}", run.run_id),
+            );
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Find the terminal idle event that proves this run's prompt finished.
