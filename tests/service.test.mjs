@@ -170,7 +170,7 @@ test("Calendar claim → shared supervisor → actual controlled check → durab
   } finally { await f.close(); }
 });
 
-test("a shell left running after idle is terminated so the run still completes and reports", { timeout: 60_000 }, async () => {
+test("a shell still running after idle reopens the same session and waits for it to finish", { timeout: 60_000 }, async () => {
   const f = await fixture();
   try {
     f.config.projects.demo.covered_instructions.push("Synthetic verification\nfixture leftover shell");
@@ -179,9 +179,36 @@ test("a shell left running after idle is terminated so the run still completes a
     const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
     assert.equal(result.status, "SUCCEEDED", f.log());
     const evidence = JSON.parse(f.query("SELECT evidence FROM scheduled_runs")[0].evidence);
+    assert.equal(evidence.leftover_shells, undefined, "shell finished before it was treated as abandoned");
+    assert.equal(evidence.background_continuations.length, 1);
+    assert.match(evidence.background_continuations[0].prompt_id, /^msg_/);
+    const persisted = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(persisted.shellDeletes, 0, "the resumed session waited for the shell; it was not killed");
+    assert.equal(persisted.prompts, 2, "one task prompt plus one automatic continuation");
+    const users = persisted.sessions[0].messages.filter(message => message.type === "user");
+    assert.match(users[0].text, /Never emit a final reply while a long command is still running/);
+    assert.match(users[1].text, /^AutoCal continuation for /);
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase != 'DELIVERED'").length === 0);
+    const telegram = JSON.parse(readFileSync(join(f.directory, "telegram", `${result.run_id}-0.json`)));
+    assert.match(telegram.payload.text, /SUCCEEDED/);
+    assert.equal(f.query("SELECT run_id FROM completed_runs")[0].run_id, result.run_id);
+  } finally { await f.close(); }
+});
+
+test("a stubborn shell left after bounded continuations is terminated so the run still completes", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.config.projects.demo.covered_instructions.push("Synthetic verification\nfixture stubborn shell");
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents([f.event("stubborn", "fixture stubborn shell")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "SUCCEEDED", f.log());
+    const evidence = JSON.parse(f.query("SELECT evidence FROM scheduled_runs")[0].evidence);
     assert.equal(evidence.leftover_shells.length, 1);
     assert.match(evidence.leftover_shells[0].command, /sleep 3600/);
+    assert.equal(evidence.background_continuations.length, 3, "bounded automatic continuation attempts");
     const persisted = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(persisted.prompts, 4, "initial prompt plus three bounded continuations");
     assert.equal(persisted.shellDeletes, 1, "the abandoned shell must be terminated exactly once");
     await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase != 'DELIVERED'").length === 0);
     const telegram = JSON.parse(readFileSync(join(f.directory, "telegram", `${result.run_id}-0.json`)));

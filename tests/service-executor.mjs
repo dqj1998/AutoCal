@@ -84,6 +84,7 @@ const server = createServer(async (request, response) => {
   if (url.pathname.endsWith("/prompt")) {
     state.prompts++;
     const text = JSON.parse(body).text;
+    const continuation = text.startsWith("AutoCal continuation for ");
     const message = { id: id("msg_"), type: "user", text, time: { created: Date.now() } };
     session.messages.push(message);
     active[session.id] = {};
@@ -99,10 +100,15 @@ const server = createServer(async (request, response) => {
         writeFileSync(join(directory, "artifacts.json"), JSON.stringify(["screen.png"]));
       }
       delete active[session.id];
-      if (text.includes("fixture leftover shell")) {
+      if (continuation) {
+        for (const [key, value] of leftovers) {
+          if (value.metadata?.sessionID === session.id && !value.metadata?.stubborn) leftovers.delete(key);
+        }
+      } else if (text.includes("fixture leftover shell") || text.includes("fixture stubborn shell")) {
         const shellId = id("sh_");
         leftovers.set(shellId, { id: shellId, status: "running", command: "sleep 3600",
-          metadata: { sessionID: session.id }, time: { started: Date.now() }, pid: 99999 });
+          metadata: { sessionID: session.id, stubborn: text.includes("fixture stubborn shell") },
+          time: { started: Date.now() }, pid: 99999 });
       }
       session.messages.push({ id: id("msg_"), type: "idle", outcome: "succeeded", time: { created: Date.now() } });
       save();
