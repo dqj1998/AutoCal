@@ -13,6 +13,110 @@ fn time() -> Result<i64> {
         .map_err(|_| "clock_unavailable".into())
 }
 
+/// Refuse new execution well before the filesystem reaches saturation; SQLite
+/// writes, workspace copies and the executor all need headroom.
+pub(crate) const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Automatic best-effort cleanup watermarks for the running service.
+pub(crate) const DISK_CLEANUP_LOW_WATER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const DISK_CLEANUP_TARGET_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+pub(crate) const EMERGENCY_WORKSPACE_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const STALE_TMP_AGE_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+pub(crate) const STALE_CACHE_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const DISK_CLEANUP_MAX_TREE_DELETES: usize = 5_000;
+
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            total = total.saturating_add(directory_size(&entry.path()));
+        } else {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    total
+}
+
+/// Remove one run's private intermediate directory only when it is a real
+/// directory with a valid 32-hex run id; symlinks are refused.
+pub(crate) fn remove_run_tree(root: &Path, run: &str) -> std::result::Result<u64, String> {
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid_cleanup_run_id".into());
+    }
+    let path = root.join(run);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err("cleanup_symlink_refused".into());
+            }
+            let bytes = directory_size(&path);
+            std::fs::remove_dir_all(&path).map_err(|_| "cleanup_remove_failed".to_owned())?;
+            Ok(bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(_) => Err("cleanup_metadata_failed".into()),
+    }
+}
+
+/// Delete regular files/symlinks under `root` older than `before_ms`, then
+/// prune empty subdirectories. Never follows symlinked directories or removes
+/// `root`. Bounded by `max_deletes` entries per call.
+pub(crate) fn purge_stale_tree(root: &Path, before_ms: i64, max_deletes: usize) -> (u64, usize) {
+    let Ok(root_metadata) = std::fs::symlink_metadata(root) else {
+        return (0, 0);
+    };
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        return (0, 0);
+    }
+    let before = std::time::UNIX_EPOCH
+        + std::time::Duration::from_millis(u64::try_from(before_ms).unwrap_or(0));
+    let mut bytes = 0_u64;
+    let mut deleted = 0_usize;
+
+    fn walk(
+        directory: &Path,
+        before: std::time::SystemTime,
+        max_deletes: usize,
+        bytes: &mut u64,
+        deleted: &mut usize,
+    ) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *deleted >= max_deletes {
+                return;
+            }
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                walk(&path, before, max_deletes, bytes, deleted);
+                let _ = std::fs::remove_dir(&path);
+            } else {
+                let old = metadata
+                    .modified()
+                    .ok()
+                    .is_some_and(|modified| modified < before);
+                if old && std::fs::remove_file(&path).is_ok() {
+                    *deleted += 1;
+                    *bytes = bytes.saturating_add(metadata.len());
+                }
+            }
+        }
+    }
+
+    walk(root, before, max_deletes, &mut bytes, &mut deleted);
+    (bytes, deleted)
+}
+
 pub(crate) fn free_space(path: &Path) -> Result<u64> {
     let stats = rustix::fs::statvfs(path).map_err(|_| "disk_space_unavailable")?;
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
@@ -88,14 +192,22 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         [command] if command=="cleanup"=>cleanup(&config,&ledger),
         [runs,list] if runs=="runs" && list=="list"=>{
+            let now=time()?;
             let rows=ledger.gate.connection().prepare(
                 "SELECT e.run_id,e.event_id,e.phase,e.reason,s.session,s.updated_ms FROM event_instances e
                  LEFT JOIN scheduled_runs s ON s.run_id=e.run_id ORDER BY e.rowid DESC LIMIT 200")
-                .map_err(|_|"runs_query_failed")?.query_map([],|r|Ok(json!({
-                    "run_id":r.get::<_,Option<String>>(0)?,"event_id":r.get::<_,String>(1)?,
-                    "phase":r.get::<_,String>(2)?,"reason":r.get::<_,String>(3)?,
-                    "session_id":r.get::<_,Option<String>>(4)?,"updated_ms":r.get::<_,Option<i64>>(5)?
-                }))).map_err(|_|"runs_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"runs_query_failed")?;
+                .map_err(|_|"runs_query_failed")?.query_map([],|r|{
+                    let phase:String=r.get(2)?;
+                    let updated_ms:Option<i64>=r.get(5)?;
+                    let age_ms=updated_ms.map(|ms|now.saturating_sub(ms));
+                    let stalled=age_ms.is_some_and(|age|crate::coordinator::execution::stalled_phase(&phase,age));
+                    Ok(json!({
+                        "run_id":r.get::<_,Option<String>>(0)?,"event_id":r.get::<_,String>(1)?,
+                        "phase":phase,"reason":r.get::<_,String>(3)?,
+                        "session_id":r.get::<_,Option<String>>(4)?,"updated_ms":updated_ms,
+                        "phase_age_ms":age_ms,"stalled":stalled
+                    }))
+                }).map_err(|_|"runs_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"runs_query_failed")?;
             println!("{}",json!({"runs":rows}));Ok(())
         }
         [runs,show,id] if runs=="runs" && show=="show"=>{
@@ -304,7 +416,7 @@ fn doctor(config: &Config) -> Result<()> {
         "execution_mode":config.execution_mode,"configuration_valid":true,"projects":projects,
         "oauth":config.oauth.as_ref().map(|o|o.status().unwrap_or(json!({"configured":false}))),
         "live_release_gates":"see_deployment_receipt_Apple_Silicon_sleep_and_applicable_live_acceptance",
-        "production_services_modified":false,"free_bytes":free_bytes,"disk_admission_ready":free_bytes>=256*1024*1024,
+        "production_services_modified":false,"free_bytes":free_bytes,"disk_admission_ready":free_bytes>=MIN_FREE_BYTES,
         "calendar_backup":crate::backup::doctor_status(config)})
     );
     Ok(())
@@ -468,5 +580,63 @@ fn write_log(config: &Config, record: Value) {
     })();
     if result.is_err() {
         eprintln!("AutoCal private operational log unavailable");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_tree_purge_removes_only_old_files_and_refuses_symlink_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tmp");
+        let nested = tree.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let old = nested.join("old.bin");
+        let fresh = nested.join("fresh.bin");
+        std::fs::write(&old, b"old-data").unwrap();
+        std::fs::write(&fresh, b"fresh-data").unwrap();
+        let now = std::time::SystemTime::now();
+        let old_time = now - std::time::Duration::from_secs(10 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            - 3 * 86_400_000;
+        let (bytes, deleted) = purge_stale_tree(&tree, before_ms, 10);
+        assert_eq!(deleted, 1);
+        assert_eq!(bytes, 8);
+        assert!(!old.exists());
+        assert!(fresh.exists(), "fresh temp files stay");
+        assert_eq!(purge_stale_tree(&tree, before_ms, 0).0, 0);
+
+        let workspace_root = root.path().join("workspaces");
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let run = "a".repeat(32);
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace_root.join(&run)).unwrap();
+        assert_eq!(
+            remove_run_tree(&workspace_root, &run),
+            Err("cleanup_symlink_refused".into())
+        );
+        assert!(outside.join("keep").exists());
+        assert_eq!(
+            remove_run_tree(&workspace_root, "../bad"),
+            Err("invalid_cleanup_run_id".into())
+        );
+        let real = workspace_root.join("b".repeat(32));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file"), b"12345").unwrap();
+        assert_eq!(remove_run_tree(&workspace_root, &"b".repeat(32)), Ok(5));
+        assert!(!real.exists());
     }
 }

@@ -169,7 +169,11 @@ project and a short status). While a run is active, the scheduler refreshes the
 same block every `service.progress_seconds` (default 60) or when the phase
 changes, through `PREPARING`, `DISPATCHING`, `EXECUTING`, `VERIFYING` and
 `STOPPING`. The `Updated:` line is rendered in Japan Standard Time (`+09:00`). The terminal delivery replaces the block with the final status
-summary. Every write preserves user text outside the block and caps the whole
+summary. When the executor reports a successful turn, AutoCal also reads the
+latest assistant text parts from the session and adds a bounded `Result summary:`
+block (at most 1200 UTF-16 units, stored as `result_summary` in the run result)
+to both the Calendar report and the Telegram message, so verified and
+`UNVERIFIED` free-text runs carry their actual conclusion. Every write preserves user text outside the block and caps the whole
 description at Google Calendar's 8192-character limit by truncating only the
 AutoCal block. `autocal.state` stays `CLAIMED` during execution; live progress
 uses `autocal.progress` so existing ownership checks remain unchanged.

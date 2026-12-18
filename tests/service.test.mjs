@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import {restoreDefaultUpdates} from "../scripts/a9-filter-restore.mjs";
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, existsSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -68,8 +68,8 @@ async function fixture() {
   const setEvents = (events) => { calendar.events = events; privateJSON(join(directory, "calendar.json"), calendar); };
   setEvents([]);
   let child; let log = "";
-  const start = async () => {
-    child = spawn(join(root, "target/debug/autocal"), ["serve-fixture", join(directory, "config.json"), directory], { stdio: ["ignore", "pipe", "pipe"] });
+  const start = async (env = {}) => {
+    child = spawn(join(root, "target/debug/autocal"), ["serve-fixture", join(directory, "config.json"), directory], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
     child.stdout.on("data", (chunk) => log += chunk); child.stderr.on("data", (chunk) => log += chunk);
     await wait(async () => {
       assert.equal(child.exitCode, null, log);
@@ -186,6 +186,25 @@ test("a shell left running after idle is terminated so the run still completes a
     await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase != 'DELIVERED'").length === 0);
     const telegram = JSON.parse(readFileSync(join(f.directory, "telegram", `${result.run_id}-0.json`)));
     assert.match(telegram.payload.text, /SUCCEEDED/);
+    assert.equal(f.query("SELECT run_id FROM completed_runs")[0].run_id, result.run_id);
+  } finally { await f.close(); }
+});
+
+test("a failed graceful quiesce still force-stops the owned executor and releases the lease", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.config.projects.demo.covered_instructions.push("Synthetic verification\nfixture quiesce failure");
+    privateJSON(join(f.directory, "config.json"), f.config);
+    f.setEvents([f.event("quiesce-failure", "fixture quiesce failure")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "SUCCEEDED", f.log());
+    assert.equal(result.stop_verified, true);
+    assert.equal(f.query("SELECT * FROM repository_leases").length, 0, "forced stop must release the repository lease");
+    assert.equal(f.query("SELECT * FROM coordinator_runs").length, 0);
+    assert.equal(f.query("SELECT phase FROM supervisor_generations")[0].phase, "STOPPED");
+    assert.match(f.query("SELECT evidence FROM supervisor_generations")[0].evidence, /forced_release_after_quiesce_failure/);
+    const serviceLog = readFileSync(join(f.config.state_directory, "service.jsonl"), "utf8");
+    assert.match(serviceLog, /lease_forced_release_after_stop_failure/);
     assert.equal(f.query("SELECT run_id FROM completed_runs")[0].run_id, result.run_id);
   } finally { await f.close(); }
 });
@@ -480,6 +499,119 @@ test("free text outside exact configured coverage is UNVERIFIED, not model-decla
     const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
     assert.equal(result.status, "UNVERIFIED"); assert.equal(result.checks.length, 1); assert.equal(result.stop_verified, true);
   } finally { await f.close(); }
+});
+
+test("low-disk maintenance removes stale terminal workspaces, artifacts, and tmp/cache but keeps fresh files", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  try {
+    f.setEvents([f.event("cleanup", "fixture success")]); await f.start();
+    const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
+    assert.equal(result.status, "SUCCEEDED", f.log());
+    await wait(() => f.query("SELECT * FROM delivery_outbox WHERE phase NOT IN ('DELIVERED','DISABLED','NOT_CLAIMED')").length === 0);
+    await f.stop();
+    const database = new DatabaseSync(join(f.config.state_directory, "gate.sqlite"));
+    try {
+      database.prepare("UPDATE scheduled_runs SET updated_ms=? WHERE run_id=?")
+        .run(Date.now() - 40 * 86_400_000, result.run_id);
+    } finally { database.close(); }
+    const staleWorkspace = join(f.config.state_directory, "workspaces", result.run_id);
+    const staleArtifacts = join(f.config.state_directory, "artifacts", result.run_id);
+    mkdirSync(staleWorkspace, { recursive: true });
+    mkdirSync(staleArtifacts, { recursive: true });
+    writeFileSync(join(staleWorkspace, "intermediate.txt"), "stale workspace copy");
+    writeFileSync(join(staleArtifacts, "old-screenshot.png"), "stale artifact");
+    const runtimeTmp = join(f.directory, "runtime", "tmp");
+    mkdirSync(runtimeTmp, { recursive: true });
+    const oldTmp = join(runtimeTmp, "stale.tmp");
+    const freshTmp = join(runtimeTmp, "fresh.tmp");
+    writeFileSync(oldTmp, "old temp");
+    writeFileSync(freshTmp, "fresh temp");
+    const past = new Date(Date.now() - 10 * 86_400_000);
+    utimesSync(oldTmp, past, past);
+    await f.start({
+      AUTOCAL_FIXTURE_DISK_LOW_WATER_BYTES: String(Number.MAX_SAFE_INTEGER),
+      AUTOCAL_FIXTURE_DISK_TARGET_BYTES: String(Number.MAX_SAFE_INTEGER),
+      AUTOCAL_FIXTURE_DISK_MAINTENANCE_INTERVAL_MS: "50",
+    });
+    await wait(() => !existsSync(staleWorkspace) && !existsSync(staleArtifacts) && !existsSync(oldTmp), 15_000);
+    assert.ok(existsSync(freshTmp), "fresh temp file must remain");
+    const serviceLog = readFileSync(join(f.config.state_directory, "service.jsonl"), "utf8");
+    const cleanup = serviceLog.trim().split("\n").map((line) => JSON.parse(line))
+      .find((entry) => entry.event === "disk_cleanup");
+    assert.ok(cleanup, serviceLog);
+    const report = JSON.parse(cleanup.detail);
+    assert.equal(report.workspace_directories_removed, 1);
+    assert.equal(report.artifact_directories_removed, 1);
+    assert.equal(report.tmp_entries_removed, 1);
+  } finally { await f.close(); }
+});
+
+test("interrupted PREPARING/DISPATCHING windows recover without duplicate sessions or prompts", { timeout: 90_000 }, async () => {
+  for (const stage of [
+    "after_session_created",
+    "after_session_persisted",
+    "after_prompt_accepted",
+    "after_dispatching_save",
+  ]) {
+    const f = await fixture();
+    try {
+      f.setEvents([f.event(`recover-${stage}`, "fixture success")]);
+      await f.start({ AUTOCAL_FIXTURE_FAULT_STAGE: stage });
+      const result = JSON.parse(await wait(
+        () => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result,
+        30_000,
+      ));
+      assert.equal(result.status, "SUCCEEDED", `${stage}\n${f.log()}`);
+      assert.equal(result.stop_verified, true);
+      const persisted = JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json")));
+      assert.equal(persisted.prompts, 1, `${stage}: exactly one prompt submission`);
+      assert.equal(persisted.sessions.length, 1, `${stage}: no duplicate session`);
+      assert.equal(f.query("SELECT phase FROM event_instances")[0].phase, "SUCCEEDED");
+      const serviceLog = readFileSync(join(f.config.state_directory, "service.jsonl"), "utf8");
+      assert.match(serviceLog, /admission_candidate_failed/);
+      assert.match(serviceLog, /fixture fault after /);
+    } finally { await f.close(); }
+  }
+});
+
+test("persistent PREPARING and DISPATCHING recovery failures hit bounded timeouts", { timeout: 60_000 }, async () => {
+  const preparing = await fixture();
+  try {
+    preparing.setEvents([preparing.event("stuck-preparing", "fixture success")]);
+    await preparing.start({
+      AUTOCAL_FIXTURE_FAULT_STAGE: "after_session_persisted,recovery_preparing_blocked:always",
+      AUTOCAL_FIXTURE_RECOVERY_TIMEOUT_MS: "1200",
+    });
+    const result = JSON.parse(await wait(
+      () => preparing.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result,
+      15_000,
+    ));
+    assert.equal(result.status, "FAILED", preparing.log());
+    assert.equal(result.reason, "preparation_recovery_timeout");
+    assert.equal(result.stop_verified, true);
+    assert.equal(preparing.query("SELECT * FROM repository_leases").length, 0);
+    assert.match(readFileSync(join(preparing.config.state_directory, "service.jsonl"), "utf8"), /preparation_recovery_timeout/);
+  } finally { await preparing.close(); }
+
+  const dispatching = await fixture();
+  try {
+    dispatching.setEvents([dispatching.event("stuck-dispatching", "fixture success")]);
+    await dispatching.start({
+      AUTOCAL_FIXTURE_FAULT_STAGE: "after_dispatching_save,recovery_dispatching_blocked:always",
+      AUTOCAL_FIXTURE_RECOVERY_TIMEOUT_MS: "1200",
+    });
+    const result = JSON.parse(await wait(
+      () => dispatching.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result,
+      15_000,
+    ));
+    assert.equal(result.status, "NEEDS_REVIEW", dispatching.log());
+    assert.equal(result.reason, "submission_delivery_unknown_no_retry");
+    assert.equal(result.stop_verified, false);
+    assert.equal(dispatching.query("SELECT phase FROM event_instances")[0].phase, "NEEDS_REVIEW");
+    const persisted = JSON.parse(readFileSync(join(dispatching.directory, "runtime/data/synthetic-service.json")));
+    assert.equal(persisted.prompts ?? 0, 0, "undelivered DISPATCHING must not invent a prompt");
+    assert.match(readFileSync(join(dispatching.config.state_directory, "service.jsonl"), "utf8"), /dispatch_recovery_timeout/);
+  } finally { await dispatching.close(); }
 });
 
 test("delivery-lost prompt is never resent, keeps the repository blocked, and has visible NEEDS_REVIEW", { timeout: 40_000 }, async () => {

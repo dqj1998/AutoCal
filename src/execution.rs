@@ -2,9 +2,94 @@ use super::*;
 use crate::calendar::Calendar;
 use crate::discovery::Instruction;
 use rusqlite::{OptionalExtension, params};
+use std::path::{Path, PathBuf};
+
+// Phase-level recovery bounds. PREPARING and DISPATCHING never reset
+// scheduled_runs.updated_ms on a failed recovery probe, so elapsed time is the
+// true dwell time in that phase.
+const PREPARATION_RECOVERY_TIMEOUT_MS: i64 = 120_000;
+const DISPATCH_DELIVERY_GRACE_MS: i64 = 5_000;
+const DISPATCH_RECOVERY_TIMEOUT_MS: i64 = 120_000;
+const VERIFYING_STALE_MS: i64 = 600_000;
+
+static FIXTURE_FAULT_FIRED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
+    std::sync::Mutex::new(None);
+static LAST_DISK_MAINTENANCE_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 
 fn failed(reason: &'static str) -> Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE, reason)
+}
+
+/// Deterministic fault injection for the fixture executor. Never active in a
+/// production service (`app.fixture.is_none()`). `AUTOCAL_FIXTURE_FAULT_STAGE`
+/// is a comma-separated list; a `:always` suffix fails every evaluation,
+/// otherwise each stage fires once per process.
+fn fixture_fault(app: &App, stage: &str) -> bool {
+    if app.fixture.is_none() {
+        return false;
+    }
+    let Some(configured) = std::env::var("AUTOCAL_FIXTURE_FAULT_STAGE").ok() else {
+        return false;
+    };
+    let matched = configured.split(',').find_map(|entry| {
+        let (wanted, always) = match entry.strip_suffix(":always") {
+            Some(wanted) => (wanted, true),
+            None => (entry, false),
+        };
+        (wanted == stage).then_some(always)
+    });
+    let Some(always) = matched else {
+        return false;
+    };
+    if always {
+        return true;
+    }
+    let Ok(mut fired) = FIXTURE_FAULT_FIRED.lock() else {
+        return false;
+    };
+    fired
+        .get_or_insert_with(std::collections::BTreeSet::new)
+        .insert(stage.to_owned())
+}
+
+fn recovery_timeout_ms(app: &App, production_ms: i64) -> i64 {
+    if app.fixture.is_some()
+        && let Ok(value) = std::env::var("AUTOCAL_FIXTURE_RECOVERY_TIMEOUT_MS")
+        && let Ok(ms) = value.parse::<i64>()
+        && ms > 0
+    {
+        return ms;
+    }
+    production_ms
+}
+
+/// Update diagnostic evidence without resetting the phase entry time
+/// (`scheduled_runs.updated_ms`). Used by recovery probes so a persistent
+/// failure still reaches its phase timeout.
+async fn update_evidence(app: &App, run: &str, evidence: &Value) -> std::result::Result<(), Fault> {
+    let (run, evidence) = (run.to_owned(), evidence.to_string());
+    with_gate(app, move |gate| {
+        gate.connection()
+            .execute(
+                "UPDATE scheduled_runs SET evidence=?2 WHERE run_id=?1",
+                params![run, evidence],
+            )
+            .map_err(storage_fault_detail)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Whether a non-terminal phase has exceeded its safe dwell budget.
+pub(crate) fn stalled_phase(phase: &str, age_ms: i64) -> bool {
+    age_ms
+        >= match phase {
+            "PREPARING" => PREPARATION_RECOVERY_TIMEOUT_MS,
+            "DISPATCHING" => DISPATCH_RECOVERY_TIMEOUT_MS,
+            "VERIFYING" => VERIFYING_STALE_MS,
+            _ => return false,
+        }
 }
 
 fn sandboxed(settings: &crate::config::Project, instruction: &Instruction) -> bool {
@@ -22,18 +107,18 @@ async fn save(
         let tx = gate
             .connection()
             .unchecked_transaction()
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         tx.execute(
             "UPDATE scheduled_runs SET evidence=?2,updated_ms=?3 WHERE run_id=?1",
             params![run, evidence, now_ms()?],
         )
-        .map_err(|_| storage_fault())?;
+        .map_err(storage_fault_detail)?;
         tx.execute(
             "UPDATE event_instances SET phase=?2 WHERE run_id=?1",
             params![run, phase],
         )
-        .map_err(|_| storage_fault())?;
-        tx.commit().map_err(|_| storage_fault())
+        .map_err(storage_fault_detail)?;
+        tx.commit().map_err(storage_fault_detail)
     })
     .await
 }
@@ -42,7 +127,7 @@ async fn finish(app: &App, run: &str, result: Value) -> std::result::Result<(), 
     let config = app.schedule.clone().ok_or_else(storage_fault)?;
     let run = run.to_owned();
     with_gate(app, move |gate| {
-        crate::outbox::finish(gate, &config, &run, &result, now_ms()?).map_err(|_| storage_fault())
+        crate::outbox::finish(gate, &config, &run, &result, now_ms()?).map_err(storage_fault_detail)
     })
     .await
 }
@@ -51,7 +136,7 @@ async fn generation(app: &App, project: &Project) -> std::result::Result<String,
     Ok(app
         .supervisors
         .lock()
-        .map_err(|_| storage_fault())?
+        .map_err(storage_fault_detail)?
         .get(&project.directory)
         .ok_or_else(storage_fault)?
         .generation()
@@ -124,12 +209,195 @@ fn run_preflight(checks: &[crate::config::Preflight]) -> std::result::Result<Vec
     Ok(results)
 }
 
+fn fixture_tuning<T: std::str::FromStr>(app: &App, key: &str, default: T) -> T {
+    if app.fixture.is_some()
+        && let Ok(value) = std::env::var(key)
+        && let Ok(parsed) = value.parse::<T>()
+    {
+        return parsed;
+    }
+    default
+}
+
+/// Best-effort cleanup when the filesystem is low: delete stale terminal-run
+/// workspace copies/artifacts and old executor tmp/cache entries. Active,
+/// undelivered or ambiguous runs are never touched.
+pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault> {
+    let Some(config) = app.schedule.clone() else {
+        return Ok(());
+    };
+    let now = now_ms()?;
+    let last = LAST_DISK_MAINTENANCE_MS.load(std::sync::atomic::Ordering::SeqCst);
+    let interval = fixture_tuning(
+        app,
+        "AUTOCAL_FIXTURE_DISK_MAINTENANCE_INTERVAL_MS",
+        60_000_i64,
+    )
+    .max(0);
+    if last != 0 && now.saturating_sub(last) < interval {
+        return Ok(());
+    }
+    let low_water = fixture_tuning(
+        app,
+        "AUTOCAL_FIXTURE_DISK_LOW_WATER_BYTES",
+        crate::ops::DISK_CLEANUP_LOW_WATER_BYTES,
+    );
+    let free = crate::ops::free_space(&config.state_directory).map_err(storage_fault_detail)?;
+    if free >= low_water {
+        LAST_DISK_MAINTENANCE_MS.store(now, std::sync::atomic::Ordering::SeqCst);
+        return Ok(());
+    }
+    LAST_DISK_MAINTENANCE_MS.store(now, std::sync::atomic::Ordering::SeqCst);
+    let target = fixture_tuning(
+        app,
+        "AUTOCAL_FIXTURE_DISK_TARGET_BYTES",
+        crate::ops::DISK_CLEANUP_TARGET_BYTES,
+    )
+    .max(free);
+    let before = now.saturating_sub(crate::ops::EMERGENCY_WORKSPACE_AGE_MS);
+    let candidates: Vec<(String, i64)> = with_gate(app, move |gate| {
+        let mut statement = gate
+            .connection()
+            .prepare(
+                "SELECT s.run_id,s.updated_ms FROM scheduled_runs s
+                 WHERE s.result IS NOT NULL AND s.updated_ms<?1
+                 AND NOT EXISTS(SELECT 1 FROM delivery_outbox d WHERE d.run_id=s.run_id
+                     AND d.phase NOT IN ('DELIVERED','DISABLED','NOT_CLAIMED'))
+                 AND NOT EXISTS(SELECT 1 FROM coordinator_runs c WHERE c.run_id=s.run_id)
+                 ORDER BY s.updated_ms ASC LIMIT 128",
+            )
+            .map_err(storage_fault_detail)?;
+        statement
+            .query_map([before], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(storage_fault_detail)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_fault_detail)
+    })
+    .await?;
+    let retention_days = config
+        .service
+        .as_ref()
+        .map_or(30, |service| service.retention_days);
+    let retention_before = now.saturating_sub(i64::from(retention_days) * 86_400_000);
+    let mut runtime_dirs: Vec<PathBuf> = config
+        .projects
+        .values()
+        .filter_map(|project| {
+            project
+                .executor
+                .as_ref()
+                .map(|executor| executor.supervisor.runtime_directory.clone())
+        })
+        .collect();
+    runtime_dirs.sort();
+    runtime_dirs.dedup();
+    let state_directory = config.state_directory.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let mut current_free = free;
+        let mut workspaces_removed = 0_u64;
+        let mut workspace_bytes = 0_u64;
+        let mut artifacts_removed = 0_u64;
+        let mut artifact_bytes = 0_u64;
+        let mut cleanup_errors = 0_u64;
+        for (run, updated_ms) in candidates {
+            if current_free >= target {
+                break;
+            }
+            match crate::ops::remove_run_tree(&state_directory.join("workspaces"), &run) {
+                Ok(bytes) if bytes > 0 => {
+                    workspaces_removed += 1;
+                    workspace_bytes = workspace_bytes.saturating_add(bytes);
+                    if let Ok(free) = crate::ops::free_space(&state_directory) {
+                        current_free = free;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => cleanup_errors += 1,
+            }
+            if updated_ms < retention_before {
+                match crate::ops::remove_run_tree(&state_directory.join("artifacts"), &run) {
+                    Ok(bytes) if bytes > 0 => {
+                        artifacts_removed += 1;
+                        artifact_bytes = artifact_bytes.saturating_add(bytes);
+                        if let Ok(free) = crate::ops::free_space(&state_directory) {
+                            current_free = free;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => cleanup_errors += 1,
+                }
+            }
+        }
+        let mut tmp_entries = 0_u64;
+        let mut tmp_bytes = 0_u64;
+        let mut cache_entries = 0_u64;
+        let mut cache_bytes = 0_u64;
+        if current_free < target {
+            let mut remaining = crate::ops::DISK_CLEANUP_MAX_TREE_DELETES;
+            let tmp_before = now.saturating_sub(crate::ops::STALE_TMP_AGE_MS);
+            let cache_before = now.saturating_sub(crate::ops::STALE_CACHE_AGE_MS);
+            for runtime in &runtime_dirs {
+                if remaining == 0 {
+                    break;
+                }
+                let (bytes, deleted) =
+                    crate::ops::purge_stale_tree(&runtime.join("tmp"), tmp_before, remaining);
+                tmp_entries += deleted as u64;
+                tmp_bytes = tmp_bytes.saturating_add(bytes);
+                remaining = remaining.saturating_sub(deleted);
+                if remaining == 0 {
+                    break;
+                }
+                let (bytes, deleted) =
+                    crate::ops::purge_stale_tree(&runtime.join("cache"), cache_before, remaining);
+                cache_entries += deleted as u64;
+                cache_bytes = cache_bytes.saturating_add(bytes);
+                remaining = remaining.saturating_sub(deleted);
+            }
+            if let Ok(free) = crate::ops::free_space(&state_directory) {
+                current_free = free;
+            }
+        }
+        json!({
+            "free_before_bytes": free,
+            "free_after_bytes": current_free,
+            "low_water_bytes": low_water,
+            "target_bytes": target,
+            "workspace_directories_removed": workspaces_removed,
+            "workspace_bytes_removed": workspace_bytes,
+            "artifact_directories_removed": artifacts_removed,
+            "artifact_bytes_removed": artifact_bytes,
+            "tmp_entries_removed": tmp_entries,
+            "tmp_bytes_removed": tmp_bytes,
+            "cache_entries_removed": cache_entries,
+            "cache_bytes_removed": cache_bytes,
+            "cleanup_errors": cleanup_errors
+        })
+    })
+    .await
+    .map_err(storage_fault_detail)?;
+    let removed = report["workspace_directories_removed"]
+        .as_u64()
+        .unwrap_or(0)
+        + report["artifact_directories_removed"].as_u64().unwrap_or(0)
+        + report["tmp_entries_removed"].as_u64().unwrap_or(0)
+        + report["cache_entries_removed"].as_u64().unwrap_or(0)
+        + report["cleanup_errors"].as_u64().unwrap_or(0);
+    if removed > 0 {
+        crate::ops::log_detail(&config, "disk_cleanup", &report.to_string());
+        eprintln!("AutoCal disk maintenance: {report}");
+    }
+    Ok(())
+}
+
 pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
-    if crate::ops::free_space(&config.state_directory).map_err(|_| storage_fault())?
-        < 256 * 1024 * 1024
+    if crate::ops::free_space(&config.state_directory).map_err(storage_fault_detail)?
+        < crate::ops::MIN_FREE_BYTES
     {
-        return Err(failed("disk_below_256_mib_new_execution_paused"));
+        return Err(failed("disk_below_min_free_new_execution_paused"));
     }
     let candidates = with_gate(app, |gate| {
         gate.connection()
@@ -138,7 +406,7 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
                  WHERE e.phase='CLAIMED' AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=e.run_id)
                  ORDER BY e.rowid LIMIT 32",
             )
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -146,22 +414,38 @@ pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
                     r.get::<_, String>(2)?,
                 ))
             })
-            .map_err(|_| storage_fault())?
+            .map_err(storage_fault_detail)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| storage_fault())
+            .map_err(storage_fault_detail)
     })
     .await?;
     let mut first_error = None;
     for (run, event_id, snapshot) in candidates {
-        if let Err(fault) = admit_candidate(app, config, run, event_id, snapshot).await
-            && first_error.is_none()
-        {
-            first_error = Some(fault);
+        let (log_run, log_event) = (run.clone(), event_id.clone());
+        if let Err(fault) = admit_candidate(app, config, run, event_id, snapshot).await {
+            // A bad candidate must not fail global lifecycle reconciliation or
+            // poison unrelated active runs. Keep the event CLAIMED for a later
+            // retry and record the concrete cause for diagnosis.
+            let detail = format!("{log_run}:{log_event}:{}:{}", fault.0.as_u16(), fault.1);
+            crate::ops::log_detail(config, "admission_candidate_failed", &detail);
+            eprintln!("AutoCal admission candidate failed ({detail})");
+            if first_error.is_none() {
+                first_error = Some(fault);
+            }
         }
     }
+    // Storage/clock faults are global and must reach the lifecycle watchdog;
+    // ordinary admission/preflight/executor errors stay isolated per candidate.
     match first_error {
-        Some(fault) => Err(fault),
-        None => Ok(()),
+        Some(fault)
+            if matches!(
+                fault.1,
+                "durable lifecycle storage unavailable" | "wall clock unavailable"
+            ) =>
+        {
+            Err(fault)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -172,9 +456,9 @@ async fn admit_candidate(
     event_id: String,
     snapshot: String,
 ) -> std::result::Result<(), Fault> {
-    let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage_fault_detail)?;
     let instruction: Instruction =
-        serde_json::from_value(snapshot["instruction"].clone()).map_err(|_| storage_fault())?;
+        serde_json::from_value(snapshot["instruction"].clone()).map_err(storage_fault_detail)?;
     let project = app
         .projects
         .get(&instruction.project)
@@ -246,7 +530,7 @@ async fn admit_candidate(
                         }
                     ],
                 )
-                .map_err(|_| storage_fault())?;
+                .map_err(storage_fault_detail)?;
             Ok(())
         })
         .await;
@@ -267,16 +551,16 @@ async fn admit_candidate(
         None
     };
     let admitted=with_gate(app,move|gate|{
-        let slot=match gate.acquire_scheduled_with_browser(&repository,&alias,&id,now_ms()?,budget_ms,browser_slots.as_deref()).map_err(|_|storage_fault())?{
-            Admission::Acquired(_) => gate.browser_slot_for_run(&id).map_err(|_|storage_fault())?,
+        let slot=match gate.acquire_scheduled_with_browser(&repository,&alias,&id,now_ms()?,budget_ms,browser_slots.as_deref()).map_err(storage_fault_detail)?{
+            Admission::Acquired(_) => gate.browser_slot_for_run(&id).map_err(storage_fault_detail)?,
             Admission::Busy(_) => return Ok(None),
         };
         // A crash between acquisition and binding retains the lease; never re-admit the event.
-        gate.bind_generation(&gen_id,&repository).map_err(|_|storage_fault())?;
-        let tx=gate.connection().unchecked_transaction().map_err(|_|storage_fault())?;
-        tx.execute("INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES(?1,?2,?2)",params![id,now_ms()?]).map_err(|_|storage_fault())?;
-        tx.execute("UPDATE event_instances SET phase='PREPARING',reason='repository_lease_acquired' WHERE run_id=?1",[id]).map_err(|_|storage_fault())?;
-        tx.commit().map_err(|_|storage_fault())?;
+        gate.bind_generation(&gen_id,&repository).map_err(storage_fault_detail)?;
+        let tx=gate.connection().unchecked_transaction().map_err(storage_fault_detail)?;
+        tx.execute("INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES(?1,?2,?2)",params![id,now_ms()?]).map_err(storage_fault_detail)?;
+        tx.execute("UPDATE event_instances SET phase='PREPARING',reason='repository_lease_acquired' WHERE run_id=?1",[id]).map_err(storage_fault_detail)?;
+        tx.commit().map_err(storage_fault_detail)?;
         Ok(Some(slot))
     }).await?;
     let Some(browser_slot) = admitted else {
@@ -287,7 +571,7 @@ async fn admit_candidate(
         let checks = settings.preflight.clone();
         let preflight = tokio::task::spawn_blocking(move || run_preflight(&checks))
             .await
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         preflight_evidence = match preflight {
             Ok(checks) => checks,
             Err(error) => vec![json!({"passed":false,"error":error})],
@@ -312,7 +596,7 @@ async fn admit_candidate(
                 "preflight": preflight_evidence
             });
             save(app, &run, "STOPPING", &evidence).await?;
-            rotate(app, project, None, true).await?;
+            rotate(app, project, None, true, true).await?;
             evidence["pending_result"]["stop_verified"] = json!(true);
             return finish(app, &run, evidence["pending_result"].clone()).await;
         }
@@ -320,7 +604,7 @@ async fn admit_candidate(
     let sandboxed = sandboxed(settings, &instruction);
     let workspace = if sandboxed {
         let root = config.state_directory.join("workspaces");
-        supervisor::private_directory(&root).map_err(|_| storage_fault())?;
+        supervisor::private_directory(&root).map_err(storage_fault_detail)?;
         let destination = root.join(&run);
         let source = project.directory.clone();
         let copy_destination = destination.clone();
@@ -328,7 +612,7 @@ async fn admit_candidate(
             crate::workspace::copy(&source, &copy_destination)
         })
         .await
-        .map_err(|_| storage_fault())?
+        .map_err(storage_fault_detail)?
         {
             Ok(()) => destination,
             Err(reason) => {
@@ -336,7 +620,7 @@ async fn admit_candidate(
                     "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null});
                 let mut evidence = json!({"pending_result":result});
                 save(app, &run, "STOPPING", &evidence).await?;
-                rotate(app, project, None, true).await?;
+                rotate(app, project, None, true, true).await?;
                 evidence["pending_result"]["stop_verified"] = json!(true);
                 return finish(app, &run, evidence["pending_result"].clone()).await;
             }
@@ -353,7 +637,7 @@ async fn admit_candidate(
         crate::git::head(&git_workspace)
     })
     .await
-    .map_err(|_| storage_fault())?;
+    .map_err(storage_fault_detail)?;
     let head = match git {
         Ok(head) => head,
         Err(reason) => {
@@ -361,18 +645,18 @@ async fn admit_candidate(
                 "project":instruction.project,"stop_verified":false,"checks":[],"artifacts":[],"git":null});
             let mut evidence = json!({"pending_result":result});
             save(app, &run, "STOPPING", &evidence).await?;
-            rotate(app, project, None, true).await?;
+            rotate(app, project, None, true, true).await?;
             evidence["pending_result"]["stop_verified"] = json!(true);
             return finish(app, &run, evidence["pending_result"].clone()).await;
         }
     };
     let root = config.state_directory.join("artifacts");
-    supervisor::private_directory(&root).map_err(|_| storage_fault())?;
+    supervisor::private_directory(&root).map_err(storage_fault_detail)?;
     let run_directory = root.join(&run);
-    supervisor::private_directory(&run_directory).map_err(|_| storage_fault())?;
-    supervisor::private_directory(&run_directory.join("incoming")).map_err(|_| storage_fault())?;
+    supervisor::private_directory(&run_directory).map_err(storage_fault_detail)?;
+    supervisor::private_directory(&run_directory.join("incoming")).map_err(storage_fault_detail)?;
     if let Some(publish) = &settings.publish {
-        result_directory(publish, &workspace, &run).map_err(|_| storage_fault())?;
+        result_directory(publish, &workspace, &run).map_err(storage_fault_detail)?;
     }
     let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
         "workspace":workspace.to_string_lossy(),
@@ -385,7 +669,7 @@ async fn admit_candidate(
     let mut delivered = Vec::new();
     if !instruction.attachments.is_empty() {
         let attachment_directory = run_directory.join("incoming").join("attachments");
-        supervisor::private_directory(&attachment_directory).map_err(|_| storage_fault())?;
+        supervisor::private_directory(&attachment_directory).map_err(storage_fault_detail)?;
         let mut statuses = Vec::new();
         let mut total_bytes = 0_u64;
         let mut failure = None;
@@ -426,35 +710,18 @@ async fn admit_candidate(
             let attachments = evidence["attachments"].clone();
             let mut failed = json!({"pending_result":result,"attachments":attachments});
             save(app, &run, "STOPPING", &failed).await?;
-            rotate(app, project, None, true).await?;
+            rotate(app, project, None, true, true).await?;
             failed["pending_result"]["stop_verified"] = json!(true);
             return finish(app, &run, failed["pending_result"].clone()).await;
         }
     }
-    let executor = settings.executor.as_ref().ok_or_else(storage_fault)?;
-    let body = json!({"title":format!("AutoCal {run}"),"location":{"directory":workspace},
-        "model":executor.model,"permissions":executor.permissions});
-    let created = upstream(
-        app,
-        project,
-        Method::POST,
-        "/api/session",
-        Bytes::from(body.to_string()),
-    )
-    .await;
-    let session = match created
-        .and_then(|(_, bytes)| json_response(&bytes))
-        .and_then(|v| {
-            if v["data"]["location"]["directory"].as_str() != workspace.to_str() {
-                return Err(failed("created_session_directory_mismatch"));
+    let session = match create_session(app, project, settings, &run, &workspace).await {
+        Ok(session) => {
+            if fixture_fault(app, "after_session_created") {
+                return Err(storage_fault_detail("fixture fault after session created"));
             }
-            v["data"]["id"]
-                .as_str()
-                .filter(|id| alias_valid(id))
-                .map(str::to_owned)
-                .ok_or_else(|| failed("created_session_id_missing"))
-        }) {
-        Ok(session) => session,
+            session
+        }
         Err(_) => {
             return uncertain(
                 app,
@@ -467,41 +734,253 @@ async fn admit_candidate(
             .await;
         }
     };
-    let (id, session_id, repository, head) = (
-        run.clone(),
-        session.clone(),
-        workspace.clone(),
-        head.clone(),
-    );
+    persist_session(app, &run, &session, &workspace, &head).await?;
+    if fixture_fault(app, "after_session_persisted") {
+        return Err(storage_fault_detail(
+            "fixture fault after session persisted",
+        ));
+    }
+    dispatch_prepared(
+        app,
+        project,
+        config,
+        settings,
+        &instruction,
+        &event_id,
+        &run,
+        &session,
+        &workspace,
+        &run_directory,
+        &mut evidence,
+        &delivered,
+        &source,
+        true,
+    )
+    .await
+}
+
+async fn create_session(
+    app: &App,
+    project: &Project,
+    settings: &crate::config::Project,
+    run: &str,
+    workspace: &Path,
+) -> std::result::Result<String, Fault> {
+    let executor = settings.executor.as_ref().ok_or_else(storage_fault)?;
+    let directory = workspace.to_str().ok_or_else(storage_fault)?;
+    let body = json!({"title":format!("AutoCal {run}"),"location":{"directory":directory},
+        "model":executor.model,"permissions":executor.permissions});
+    let created = upstream(
+        app,
+        project,
+        Method::POST,
+        "/api/session",
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    created
+        .and_then(|(_, bytes)| json_response(&bytes))
+        .and_then(|v| {
+            if v["data"]["location"]["directory"].as_str() != Some(directory) {
+                return Err(failed("created_session_directory_mismatch"));
+            }
+            v["data"]["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+                .ok_or_else(|| failed("created_session_id_missing"))
+        })
+}
+
+async fn persist_session(
+    app: &App,
+    run: &str,
+    session: &str,
+    workspace: &Path,
+    head: &str,
+) -> std::result::Result<(), Fault> {
+    let id = run.to_owned();
+    let session_id = session.to_owned();
+    let repository = workspace.to_str().ok_or_else(storage_fault)?.to_owned();
+    let head = head.to_owned();
     with_gate(app, move |gate| {
         let tx = gate
             .connection()
             .unchecked_transaction()
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
         tx.execute(
             "UPDATE scheduled_runs SET session=?2,before_head=?3 WHERE run_id=?1",
             params![id, session_id, head],
         )
-        .map_err(|_| storage_fault())?;
+        .map_err(storage_fault_detail)?;
         tx.execute(
             "UPDATE coordinator_runs SET session=?2 WHERE run_id=?1",
             params![id, session_id],
         )
-        .map_err(|_| storage_fault())?;
+        .map_err(storage_fault_detail)?;
         tx.execute(
-            "INSERT INTO known_sessions VALUES(?1,?2,?3)",
-            params![session_id, repository.to_str(), id],
+            "INSERT INTO known_sessions(session,repository,run_id) VALUES(?1,?2,?3)
+             ON CONFLICT(session) DO NOTHING",
+            params![session_id, repository, id],
         )
-        .map_err(|_| storage_fault())?;
-        tx.commit().map_err(|_| storage_fault())
+        .map_err(storage_fault_detail)?;
+        tx.commit().map_err(storage_fault_detail)
     })
-    .await?;
-    // Recheck immediately before the single prompt; session creation may have taken time.
-    let fresh = source.get(&event_id).await;
+    .await
+}
+
+async fn find_run_session(
+    app: &App,
+    project: &Project,
+    run: &str,
+    workspace: &Path,
+) -> std::result::Result<Option<String>, Fault> {
+    let sessions = super::all_sessions(app, project).await?;
+    let title = format!("AutoCal {run}");
+    let workspace = workspace.to_str();
+    Ok(sessions
+        .into_iter()
+        .find(|item| {
+            item["title"].as_str() == Some(title.as_str())
+                && item["location"]["directory"].as_str() == workspace
+        })
+        .and_then(|item| {
+            item["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+        }))
+}
+
+async fn record_submission(
+    app: &App,
+    project: &Project,
+    inbox: &str,
+) -> std::result::Result<(), Fault> {
+    let gen_id = generation(app, project).await?;
+    let inbox = inbox.to_owned();
+    with_gate(app, move |gate| {
+        let existing: Option<String> = gate
+            .connection()
+            .query_row(
+                "SELECT inbox_id FROM supervisor_generations
+                 WHERE generation=?1 AND phase='RUNNING' AND run_id IS NOT NULL",
+                [&gen_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(storage_fault_detail)?
+            .flatten();
+        match existing {
+            None => gate
+                .generation_submission(&gen_id, &inbox)
+                .map_err(storage_fault_detail)?,
+            Some(current) if current == inbox => {}
+            Some(_) => return Err(storage_fault_detail("submission generation mismatch")),
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn deliverable_attachments(
+    instruction: &Instruction,
+    run_directory: &Path,
+    evidence: &Value,
+) -> Vec<crate::attachments::Delivered> {
+    if instruction.attachments.is_empty() {
+        return Vec::new();
+    }
+    let directory = run_directory.join("incoming").join("attachments");
+    let statuses = evidence["attachments"].as_array();
+    instruction
+        .attachments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, attachment)| {
+            let downloaded = statuses.is_some_and(|list| {
+                list.iter().any(|entry| {
+                    entry["index"].as_u64() == Some(index as u64) && entry["status"] == "downloaded"
+                })
+            });
+            if !downloaded {
+                return None;
+            }
+            let name = crate::attachments::safe_filename(index, attachment);
+            Some(crate::attachments::Delivered {
+                title: attachment.title.clone(),
+                mime_type: attachment.mime_type.clone(),
+                file_url: attachment.file_url.clone(),
+                file_id: attachment.file_id.clone(),
+                local: directory.join(name),
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_text(
+    run: &str,
+    instruction: &Instruction,
+    run_directory: &Path,
+    delivered: &[crate::attachments::Delivered],
+    browser_slot: Option<&str>,
+    settings: &crate::config::Project,
+    workspace: &Path,
+) -> String {
+    let mut text = format!(
+        "AutoCal run {run}. Work only on this registered project. Do not daemonize or leave background work. Do not send notifications or calendar requests. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
+        instruction.summary,
+        instruction.text,
+        run_directory.join("incoming").display()
+    );
+    text.push_str(&crate::attachments::prompt_fragment(delivered));
+    if let Some(slot) = browser_slot {
+        text.push_str(&format!(
+            "\n\nBrowserSkill browser selector for this run: `{slot}`. Pass `--browser \"{slot}\"` to `bsk open` or export BSK_BROWSER=\"{slot}\" before bsk or browser scripts; never use another browser profile."
+        ));
+    }
+    if let Some(publish) = &settings.publish {
+        text.push_str(&format!(
+            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish. When the run did publish, put each item in \"published\" as an object with its platform and URL, for example {{\"finished\":true,\"published\":[{{\"platform\":\"youtube\",\"url\":\"https://...\"}}],\"drafts\":[]}} (a bare URL string is also accepted). AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence. Before listing a URL, make sure the logged-in browser opens it directly and shows the published item; Slack permalinks are resolved to the workspace's app channel page automatically.",
+            publish.result_path(workspace, run).display()
+        ));
+    }
+    text
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_prepared(
+    app: &App,
+    project: &Project,
+    config: &crate::config::Config,
+    settings: &crate::config::Project,
+    instruction: &Instruction,
+    event_id: &str,
+    run: &str,
+    session: &str,
+    workspace: &Path,
+    run_directory: &Path,
+    evidence: &mut Value,
+    delivered: &[crate::attachments::Delivered],
+    source: &crate::scheduler::Source,
+    record_intent: bool,
+) -> std::result::Result<(), Fault> {
+    let fresh = source.get(event_id).await;
     if !fresh.is_ok_and(|event| {
-        crate::discovery::validate(config, &event).is_ok_and(|(value, _)| value == instruction)
-            && event.extended_properties.private.get("autocal.run_id") == Some(&run)
-            && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant)
+        crate::discovery::validate(config, &event).is_ok_and(|(value, _)| value == *instruction)
+            && event
+                .extended_properties
+                .private
+                .get("autocal.run_id")
+                .map(String::as_str)
+                == Some(run)
+            && event
+                .extended_properties
+                .private
+                .get("autocal.claimant")
+                .map(String::as_str)
+                == Some(config.claimant.as_str())
             && event
                 .extended_properties
                 .private
@@ -513,48 +992,72 @@ async fn admit_candidate(
         return stop_with_result(
             app,
             project,
-            &run,
-            &session,
+            run,
+            session,
             &instruction.project,
             ("REJECTED", "calendar_changed_during_preparation"),
-            &mut evidence,
+            evidence,
         )
         .await;
     }
-    if let Some(window) = &config.acceptance_window {
-        window
-            .automatic(
-                &event_id,
-                &run,
-                &session,
-                &format!(
-                    "{}\n{}",
-                    instruction.summary.trim(),
-                    instruction.text.trim()
-                ),
-            )
-            .map_err(|_| failed("acceptance_automatic_slot_unavailable"))?;
+    if record_intent {
+        if let Some(window) = &config.acceptance_window {
+            window
+                .automatic(
+                    event_id,
+                    run,
+                    session,
+                    &format!(
+                        "{}\n{}",
+                        instruction.summary.trim(),
+                        instruction.text.trim()
+                    ),
+                )
+                .map_err(|_| failed("acceptance_automatic_slot_unavailable"))?;
+        }
+        evidence["prompt_intent_ms"] = json!(now_ms()?);
+        save(app, run, "DISPATCHING", evidence).await?;
+        if fixture_fault(app, "after_dispatching_save") {
+            return Err(storage_fault_detail("fixture fault after dispatching save"));
+        }
     }
-    evidence["prompt_intent_ms"] = json!(now_ms()?);
-    save(app, &run, "DISPATCHING", &evidence).await?;
-    let mut text = format!(
-        "AutoCal run {run}. Work only on this registered project. Do not daemonize or leave background work. Do not send notifications or calendar requests. Task summary:\n{}\nTask instructions:\n{}\n\nThis run's artifact directory: {}\nSave PNG screenshots there, and register filenames in artifacts.json as a JSON string array. Do not include source or logs. Verification is performed independently; do not claim success as evidence.",
-        instruction.summary,
-        instruction.text,
-        run_directory.join("incoming").display()
+    submit_prompt(
+        app,
+        project,
+        settings,
+        instruction,
+        run,
+        session,
+        workspace,
+        run_directory,
+        evidence,
+        delivered,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_prompt(
+    app: &App,
+    project: &Project,
+    settings: &crate::config::Project,
+    instruction: &Instruction,
+    run: &str,
+    session: &str,
+    workspace: &Path,
+    run_directory: &Path,
+    evidence: &mut Value,
+    delivered: &[crate::attachments::Delivered],
+) -> std::result::Result<(), Fault> {
+    let text = prompt_text(
+        run,
+        instruction,
+        run_directory,
+        delivered,
+        evidence["browser_slot"].as_str(),
+        settings,
+        workspace,
     );
-    text.push_str(&crate::attachments::prompt_fragment(&delivered));
-    if let Some(slot) = &browser_slot {
-        text.push_str(&format!(
-            "\n\nBrowserSkill browser selector for this run: `{slot}`. Pass `--browser \"{slot}\"` to `bsk open` or export BSK_BROWSER=\"{slot}\" before bsk or browser scripts; never use another browser profile."
-        ));
-    }
-    if let Some(publish) = &settings.publish {
-        text.push_str(&format!(
-            "\n\nThis is a publishing run. Use BrowserSkill (bsk) to drive the browser that is already open and logged in. Never start another Chrome and never copy a browser profile. All bsk commands share this run's BSK_SCOPE; do not override it, and close the browser session when done. Before creating a new draft, check existing drafts and reuse a matching one. Create at most one new draft per platform, and delete any draft you create that will not be published. Every draft you create must be published or deleted before you finish; do not leave test, duplicate or empty drafts. Before your final message, write {} as JSON: {{\"finished\":true,\"published\":[],\"drafts\":[]}}. Set \"finished\" to true only when the task is complete; leave \"published\" and \"drafts\" empty when the run produced nothing to publish. When the run did publish, put each item in \"published\" as an object with its platform and URL, for example {{\"finished\":true,\"published\":[{{\"platform\":\"youtube\",\"url\":\"https://...\"}}],\"drafts\":[]}} (a bare URL string is also accepted). AutoCal reopens each URL in the same logged-in browser to verify it; do not claim success as evidence. Before listing a URL, make sure the logged-in browser opens it directly and shows the published item; Slack permalinks are resolved to the workspace's app channel page automatically.",
-            publish.result_path(&workspace, &run).display()
-        ));
-    }
     let submitted = upstream(
         app,
         project,
@@ -576,22 +1079,20 @@ async fn admit_candidate(
         Err(_) => {
             return uncertain(
                 app,
-                &run,
+                run,
                 &instruction.project,
-                Some(&session),
+                Some(session),
                 "submission_delivery_unknown_no_retry",
-                &evidence,
+                evidence,
             )
             .await;
         }
     };
-    let gen_id = generation(app, project).await?;
-    with_gate(app, move |gate| {
-        gate.generation_submission(&gen_id, &inbox)
-            .map_err(|_| storage_fault())
-    })
-    .await?;
-    save(app, &run, "EXECUTING", &evidence).await
+    if fixture_fault(app, "after_prompt_accepted") {
+        return Err(storage_fault_detail("fixture fault after prompt accepted"));
+    }
+    record_submission(app, project, &inbox).await?;
+    save(app, run, "EXECUTING", evidence).await
 }
 
 async fn uncertain(
@@ -731,9 +1232,13 @@ async fn stop_with_result(
         "stop_verified":false,"verification_version":evidence["verification_version"],
         "checks":evidence["checks"],"artifacts":evidence.get("artifacts").cloned().unwrap_or(json!([])),
         "git":evidence["git"],"usage":null,
+        "result_summary":evidence.get("result_summary").cloned().unwrap_or(json!("")),
         "publish":evidence.get("publish").cloned().unwrap_or(json!(null))});
     save(app, run, "STOPPING", evidence).await?;
-    if rotate(app, project, Some(session), true).await.is_err() {
+    if rotate(app, project, Some(session), true, true)
+        .await
+        .is_err()
+    {
         return uncertain(
             app,
             run,
@@ -1280,6 +1785,260 @@ async fn verify_publish(
     .await
 }
 
+fn prompt_marker(run: &str) -> String {
+    format!("AutoCal run {run}.")
+}
+
+fn message_text(message: &Value) -> String {
+    let mut pieces = Vec::new();
+    if let Some(text) = message["text"].as_str()
+        && !text.trim().is_empty()
+    {
+        pieces.push(text.trim());
+    }
+    if let Some(parts) = message["content"]
+        .as_array()
+        .or_else(|| message["parts"].as_array())
+    {
+        for part in parts {
+            if part["type"] == "text"
+                && let Some(text) = part["text"].as_str()
+                && !text.trim().is_empty()
+            {
+                pieces.push(text.trim());
+            }
+        }
+    }
+    pieces.join("\n")
+}
+
+fn marked_message_id(items: &[Value], marker: &str, require_user: bool) -> Option<String> {
+    items
+        .iter()
+        .find(|item| {
+            (!require_user || item["type"] == "user") && message_text(item).contains(marker)
+        })
+        .and_then(|item| {
+            item["id"]
+                .as_str()
+                .filter(|id| alias_valid(id))
+                .map(str::to_owned)
+        })
+}
+
+async fn record_recovery_failure(
+    app: &App,
+    run: &str,
+    phase: &str,
+    evidence: &mut Value,
+    fault: &Fault,
+) -> std::result::Result<(), Fault> {
+    let now = now_ms()?;
+    if evidence["recovery_first_ms"].as_i64().is_none() {
+        evidence["recovery_first_ms"] = json!(now);
+    }
+    evidence["recovery_attempts"] = json!(evidence["recovery_attempts"].as_u64().unwrap_or(0) + 1);
+    let detail = format!("{phase}:{}:{}", fault.0.as_u16(), fault.1);
+    let changed = evidence["recovery_error"].as_str() != Some(detail.as_str());
+    evidence["recovery_error"] = json!(detail);
+    update_evidence(app, run, evidence).await?;
+    if changed && let Some(config) = &app.schedule {
+        crate::ops::log_detail(config, "run_recovery_failed", &format!("{run}:{detail}"));
+    }
+    Ok(())
+}
+
+async fn finish_without_session(
+    app: &App,
+    project: &Project,
+    run: &str,
+    alias: &str,
+    status: &str,
+    reason: &str,
+    evidence: &mut Value,
+) -> std::result::Result<(), Fault> {
+    evidence["pending_result"] = json!({
+        "run_id":run,"status":status,"reason":reason,"session_id":null,
+        "project":alias,"stop_verified":false,"checks":evidence["checks"],
+        "artifacts":[],"git":null
+    });
+    save(app, run, "STOPPING", evidence).await?;
+    rotate(app, project, None, true, true).await?;
+    evidence["pending_result"]["stop_verified"] = json!(true);
+    finish(app, run, evidence["pending_result"].clone()).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_preparing(
+    app: &App,
+    project: &Project,
+    config: &crate::config::Config,
+    settings: &crate::config::Project,
+    run: &crate::gate::Run,
+    event_id: &str,
+    snapshot: &Value,
+    evidence: &mut Value,
+    workspace: &Path,
+    source: &crate::scheduler::Source,
+) -> std::result::Result<(), Fault> {
+    if fixture_fault(app, "recovery_preparing_blocked") {
+        return Err(storage_fault_detail("fixture recovery_preparing_blocked"));
+    }
+    let instruction: Instruction =
+        serde_json::from_value(snapshot["instruction"].clone()).map_err(storage_fault_detail)?;
+    let head = evidence["before_head"].as_str().unwrap_or("").to_owned();
+    let mut session = run.session.clone();
+    if session.is_empty() {
+        // The crash may have happened after a session was created but before its
+        // id was persisted. Adopt the deterministic session when the executor
+        // still has it; otherwise create it, idempotently.
+        session = match find_run_session(app, project, &run.run_id, workspace).await? {
+            Some(found) => found,
+            None => create_session(app, project, settings, &run.run_id, workspace).await?,
+        };
+        persist_session(app, &run.run_id, &session, workspace, &head).await?;
+        if let Some(config) = &app.schedule {
+            crate::ops::log_detail(
+                config,
+                "preparation_session_recovered",
+                &format!("{}:{session}", run.run_id),
+            );
+        }
+    }
+    let run_directory = config.state_directory.join("artifacts").join(&run.run_id);
+    let delivered = deliverable_attachments(&instruction, &run_directory, evidence);
+    dispatch_prepared(
+        app,
+        project,
+        config,
+        settings,
+        &instruction,
+        event_id,
+        &run.run_id,
+        &session,
+        workspace,
+        &run_directory,
+        evidence,
+        &delivered,
+        source,
+        true,
+    )
+    .await?;
+    if let Some(config) = &app.schedule {
+        crate::ops::log_detail(
+            config,
+            "preparation_recovered",
+            &format!("{}:{session}", run.run_id),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_dispatching(
+    app: &App,
+    project: &Project,
+    config: &crate::config::Config,
+    settings: &crate::config::Project,
+    run: &crate::gate::Run,
+    event_id: &str,
+    snapshot: &Value,
+    evidence: &mut Value,
+    workspace: &Path,
+    phase_updated_ms: i64,
+) -> std::result::Result<bool, Fault> {
+    if fixture_fault(app, "recovery_dispatching_blocked") {
+        return Err(storage_fault_detail("fixture recovery_dispatching_blocked"));
+    }
+    let marker = prompt_marker(&run.run_id);
+    let messages = data_gone(
+        app,
+        project,
+        &format!("/api/session/{}/message?order=desc&limit=20", run.session),
+    )
+    .await?;
+    let mut delivered = messages
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|items| marked_message_id(items, &marker, true));
+    let mut queued_unknown = false;
+    if delivered.is_none()
+        && let Some(inbox) =
+            data_gone(app, project, &format!("/api/session/{}/inbox", run.session)).await?
+        && let Some(items) = inbox.as_array()
+    {
+        delivered = marked_message_id(items, &marker, false);
+        if delivered.is_none() && !items.is_empty() {
+            // The executor has queued work for this session but its shape
+            // does not identify our prompt; wait rather than duplicate it.
+            queued_unknown = true;
+        }
+    }
+    if let Some(inbox) = delivered {
+        record_submission(app, project, &inbox).await?;
+        evidence["dispatch_recovered_ms"] = json!(now_ms()?);
+        save(app, &run.run_id, "EXECUTING", evidence).await?;
+        if let Some(config) = &app.schedule {
+            crate::ops::log_detail(
+                config,
+                "dispatch_recovered",
+                &format!("{}:{inbox}", run.run_id),
+            );
+        }
+        return Ok(false);
+    }
+    if queued_unknown {
+        return Ok(true);
+    }
+    let now = now_ms()?;
+    if evidence["dispatch_retry_ms"].as_i64().is_some() {
+        // A recovery retry was already issued. Keep polling the executor for
+        // the marker; the caller's DISPATCH_RECOVERY_TIMEOUT_MS bounds it.
+        return Ok(true);
+    }
+    if now.saturating_sub(phase_updated_ms) < DISPATCH_DELIVERY_GRACE_MS {
+        return Ok(true);
+    }
+    // The grace elapsed and no message/inbox marker exists: the durable
+    // DISPATCHING intent was never delivered. Retry exactly once.
+    evidence["dispatch_recovery_attempts"] =
+        json!(evidence["dispatch_recovery_attempts"].as_u64().unwrap_or(0) + 1);
+    evidence["dispatch_retry_ms"] = json!(now);
+    update_evidence(app, &run.run_id, evidence).await?;
+    if let Some(config) = &app.schedule {
+        crate::ops::log_detail(
+            config,
+            "dispatch_recovery_retry",
+            &format!("{}:prompt_not_found_in_executor", run.run_id),
+        );
+    }
+    let instruction: Instruction =
+        serde_json::from_value(snapshot["instruction"].clone()).map_err(storage_fault_detail)?;
+    let source = crate::scheduler::Source::connect(config, app.fixture.as_deref())
+        .await
+        .map_err(|_| failed("calendar_preflight_failed"))?;
+    let run_directory = config.state_directory.join("artifacts").join(&run.run_id);
+    let delivered = deliverable_attachments(&instruction, &run_directory, evidence);
+    dispatch_prepared(
+        app,
+        project,
+        config,
+        settings,
+        &instruction,
+        event_id,
+        &run.run_id,
+        &run.session,
+        workspace,
+        &run_directory,
+        evidence,
+        &delivered,
+        &source,
+        false,
+    )
+    .await?;
+    Ok(false)
+}
+
 pub(super) async fn reconcile(
     app: &App,
     project: &Project,
@@ -1288,31 +2047,154 @@ pub(super) async fn reconcile(
 ) -> std::result::Result<bool, Fault> {
     let id = run.run_id.clone();
     let record=with_gate(app,move|gate|{
-        gate.connection().query_row("SELECT s.evidence,s.result,e.snapshot,e.phase FROM scheduled_runs s JOIN event_instances e ON e.run_id=s.run_id WHERE s.run_id=?1",
-            [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
-            .optional().map_err(|_|storage_fault())
+        gate.connection().query_row("SELECT s.evidence,s.result,e.snapshot,e.phase,s.updated_ms,e.event_id FROM scheduled_runs s JOIN event_instances e ON e.run_id=s.run_id WHERE s.run_id=?1",
+            [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?)))
+            .optional().map_err(storage_fault_detail)
     }).await?;
-    let Some((evidence, result, snapshot, phase)) = record else {
+    let Some((evidence, result, snapshot, phase, phase_updated_ms, event_id)) = record else {
         return Ok(false);
     };
-    let mut evidence: Value = serde_json::from_str(&evidence).map_err(|_| storage_fault())?;
+    let mut evidence: Value = serde_json::from_str(&evidence).map_err(storage_fault_detail)?;
     let workspace = evidence["workspace"]
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| project.directory.clone());
-    if result.is_some() {
-        if run.stop_requested {
-            let _ = rotate(
+    if let Some(result) = &result {
+        // A run whose stop was unverified can already have a durable result
+        // while its generation and lease are still held. Retry retirement (with
+        // forced release after quiesce failure/timeout) on every lifecycle
+        // tick. Ambiguous dispatch/preparation results stay blocked until their
+        // deadline or operator review, preserving the no-replay contract.
+        let stop_unverified = serde_json::from_str::<Value>(result)
+            .ok()
+            .is_some_and(|value| value["reason"] == "owned_stop_unverified_repository_blocked");
+        if run.stop_requested || stop_unverified {
+            let session = (!run.session.is_empty()).then_some(run.session.as_str());
+            if let Err(fault) = rotate(app, project, session, true, true).await
+                && let Some(config) = &app.schedule
+            {
+                crate::ops::log_detail(config, "unverified_stop_retry_failed", fault.1);
+            }
+        }
+        return Ok(true);
+    }
+    let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
+    // Phase-aware watchdog. PREPARING and DISPATCHING are resumable before a
+    // prompt is confirmed delivered; they must never silently wait for the
+    // multi-hour run deadline.
+    if !run.stop_requested && phase == "PREPARING" {
+        let settings = config
+            .projects
+            .get(&run.project)
+            .ok_or_else(storage_fault)?;
+        let snapshot_value: Value =
+            serde_json::from_str(&snapshot).map_err(storage_fault_detail)?;
+        let outcome = match crate::scheduler::Source::connect(config, app.fixture.as_deref()).await
+        {
+            Ok(source) => {
+                recover_preparing(
+                    app,
+                    project,
+                    config,
+                    settings,
+                    run,
+                    &event_id,
+                    &snapshot_value,
+                    &mut evidence,
+                    &workspace,
+                    &source,
+                )
+                .await
+            }
+            Err(_) => Err(failed("calendar_preflight_failed")),
+        };
+        match outcome {
+            Ok(()) => return Ok(true),
+            Err(fault) => {
+                record_recovery_failure(app, &run.run_id, "PREPARING", &mut evidence, &fault)
+                    .await?;
+                if now_ms()?.saturating_sub(phase_updated_ms)
+                    >= recovery_timeout_ms(app, PREPARATION_RECOVERY_TIMEOUT_MS)
+                {
+                    crate::ops::log_detail(
+                        config,
+                        "preparation_recovery_timeout",
+                        &format!("{}:{phase_updated_ms}", run.run_id),
+                    );
+                    if run.session.is_empty() {
+                        finish_without_session(
+                            app,
+                            project,
+                            &run.run_id,
+                            &run.project,
+                            "FAILED",
+                            "preparation_recovery_timeout",
+                            &mut evidence,
+                        )
+                        .await?;
+                    } else {
+                        stop_with_result(
+                            app,
+                            project,
+                            &run.run_id,
+                            &run.session,
+                            &run.project,
+                            ("FAILED", "preparation_recovery_timeout"),
+                            &mut evidence,
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(true);
+            }
+        }
+    }
+    if !run.stop_requested && phase == "DISPATCHING" && !run.session.is_empty() {
+        let settings = config
+            .projects
+            .get(&run.project)
+            .ok_or_else(storage_fault)?;
+        let snapshot_value: Value =
+            serde_json::from_str(&snapshot).map_err(storage_fault_detail)?;
+        let outcome = recover_dispatching(
+            app,
+            project,
+            config,
+            settings,
+            run,
+            &event_id,
+            &snapshot_value,
+            &mut evidence,
+            &workspace,
+            phase_updated_ms,
+        )
+        .await;
+        let waiting = match outcome {
+            Ok(waiting) => waiting,
+            Err(fault) => {
+                record_recovery_failure(app, &run.run_id, "DISPATCHING", &mut evidence, &fault)
+                    .await?;
+                true
+            }
+        };
+        if waiting
+            && now_ms()?.saturating_sub(phase_updated_ms)
+                >= recovery_timeout_ms(app, DISPATCH_RECOVERY_TIMEOUT_MS)
+        {
+            crate::ops::log_detail(
+                config,
+                "dispatch_recovery_timeout",
+                &format!("{}:{phase_updated_ms}", run.run_id),
+            );
+            uncertain(
                 app,
-                project,
-                if run.session.is_empty() {
-                    None
-                } else {
-                    Some(&run.session)
-                },
-                true,
+                &run.run_id,
+                &run.project,
+                Some(&run.session),
+                "submission_delivery_unknown_no_retry",
+                &evidence,
             )
-            .await;
+            .await?;
         }
         return Ok(true);
     }
@@ -1341,6 +2223,39 @@ pub(super) async fn reconcile(
         .await?;
         return Ok(true);
     }
+    if phase == "STOPPING" {
+        let Some(mut pending) = evidence.get("pending_result").cloned() else {
+            uncertain(
+                app,
+                &run.run_id,
+                &run.project,
+                Some(&run.session),
+                "preparation_interrupted_manual_review",
+                &evidence,
+            )
+            .await?;
+            return Ok(true);
+        };
+        if rotate(app, project, Some(&run.session), true, true)
+            .await
+            .is_err()
+        {
+            uncertain(
+                app,
+                &run.run_id,
+                &run.project,
+                Some(&run.session),
+                "owned_stop_unverified_repository_blocked",
+                &evidence,
+            )
+            .await?;
+            return Ok(true);
+        }
+        close_browser_scope(&project.directory, evidence["browser_slot"].as_str());
+        pending["stop_verified"] = json!(true);
+        finish(app, &run.run_id, pending).await?;
+        return Ok(true);
+    }
     let permission = data(
         app,
         project,
@@ -1360,6 +2275,24 @@ pub(super) async fn reconcile(
         .await?;
         return Ok(true);
     }
+    if phase == "VERIFYING" && now_ms()?.saturating_sub(phase_updated_ms) >= VERIFYING_STALE_MS {
+        crate::ops::log_detail(
+            config,
+            "verification_recovery_timeout",
+            &format!("{}:{phase_updated_ms}", run.run_id),
+        );
+        stop_with_result(
+            app,
+            project,
+            &run.run_id,
+            &run.session,
+            &run.project,
+            ("FAILED", "verification_timeout"),
+            &mut evidence,
+        )
+        .await?;
+        return Ok(true);
+    }
     if phase == "EXECUTING" {
         // Do not fetch the full message timeline: tool outputs (PDF and image
         // reads) can be several megabytes each. `terminal_idle` falls back to
@@ -1368,6 +2301,9 @@ pub(super) async fn reconcile(
             return Ok(true);
         };
         evidence["model_outcome"] = terminal["outcome"].clone();
+        if let Some(summary) = final_response(app, project, &run.session).await {
+            evidence["result_summary"] = json!(summary);
+        }
         if terminal["outcome"] != "succeeded" {
             stop_with_result(
                 app,
@@ -1430,10 +2366,10 @@ pub(super) async fn reconcile(
         // Durable dispatch/preparation intent never becomes a second submission after restart.
         return Ok(true);
     }
-    let snapshot: Value = serde_json::from_str(&snapshot).map_err(|_| storage_fault())?;
+    let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage_fault_detail)?;
     let mut checks: Vec<crate::config::Verification> =
         serde_json::from_value(snapshot["verification"]["verification"].clone())
-            .map_err(|_| storage_fault())?;
+            .map_err(storage_fault_detail)?;
     for check in &mut checks {
         if let Ok(relative) = check.directory.strip_prefix(&project.directory) {
             check.directory = workspace.join(relative);
@@ -1516,14 +2452,14 @@ pub(super) async fn reconcile(
         )
     })
     .await
-    .map_err(|_| storage_fault())?;
+    .map_err(storage_fault_detail)?;
     let (images, artifact_valid) = match captured.0 {
         Ok(images) => (images, true),
         Err(_) => (vec![], false),
     };
     let git_valid = captured.1.is_ok();
     evidence["git"] = captured.1.unwrap_or(Value::Null);
-    evidence["artifacts"] = serde_json::to_value(&images).map_err(|_| storage_fault())?;
+    evidence["artifacts"] = serde_json::to_value(&images).map_err(storage_fault_detail)?;
     let required = checks
         .iter()
         .flat_map(|c| &c.artifacts)
@@ -1599,6 +2535,72 @@ fn newest_terminal(messages: &[Value], since_ms: i64) -> Option<&Value> {
         .find(|message| terminal_idle_at(message, since_ms))
 }
 
+/// Read the executor's final assistant text as a bounded human-readable outcome.
+/// The terminal report ideally carries this summary so the user sees what the
+/// run concluded without opening the session. Any read failure is non-fatal.
+async fn final_response(app: &App, project: &Project, session: &str) -> Option<String> {
+    let messages = data_gone(
+        app,
+        project,
+        &format!("/api/session/{session}/message?type=assistant&order=desc&limit=4"),
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let text = latest_assistant_text(messages.as_array()?);
+    if text.is_empty() {
+        None
+    } else {
+        Some(bounded_result_summary(&text))
+    }
+}
+
+fn latest_assistant_text(messages: &[Value]) -> String {
+    messages
+        .iter()
+        .filter(|message| message["type"] == "assistant")
+        .find_map(|message| {
+            let text = assistant_message_text(message);
+            if text.is_empty() { None } else { Some(text) }
+        })
+        .unwrap_or_default()
+}
+
+fn assistant_message_text(message: &Value) -> String {
+    let parts = message["content"]
+        .as_array()
+        .or_else(|| message["parts"].as_array());
+    let mut pieces = Vec::new();
+    if let Some(parts) = parts {
+        for part in parts {
+            if part["type"] == "text"
+                && let Some(text) = part["text"].as_str()
+                && !text.trim().is_empty()
+            {
+                pieces.push(text.trim());
+            }
+        }
+    }
+    if pieces.is_empty()
+        && let Some(text) = message["text"].as_str()
+        && !text.trim().is_empty()
+    {
+        pieces.push(text.trim());
+    }
+    pieces.join("\n\n")
+}
+
+fn bounded_result_summary(text: &str) -> String {
+    const LIMIT: usize = 2000;
+    let text = text.trim();
+    if text.chars().count() <= LIMIT {
+        return text.to_owned();
+    }
+    let mut bounded: String = text.chars().take(LIMIT - 1).collect();
+    bounded.push('…');
+    bounded
+}
+
 fn terminal_idle_at(message: &Value, since_ms: i64) -> bool {
     message["type"] == "idle"
         && matches!(
@@ -1622,25 +2624,25 @@ pub(super) async fn fault(app: &App) -> std::result::Result<(), Fault> {
         let rows=gate.connection().prepare(
             "SELECT s.run_id,s.evidence,c.project,c.session,c.repository FROM scheduled_runs s
              JOIN coordinator_runs c ON c.run_id=s.run_id WHERE s.result IS NULL")
-            .map_err(|_|storage_fault())?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+            .map_err(storage_fault_detail)?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
                 r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))
-            .map_err(|_|storage_fault())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|storage_fault())?;
+            .map_err(storage_fault_detail)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_fault_detail)?;
         for (run,evidence,project,session,repository) in rows {
-            let mut evidence:Value=serde_json::from_str(&evidence).map_err(|_|storage_fault())?;
+            let mut evidence:Value=serde_json::from_str(&evidence).map_err(storage_fault_detail)?;
             let now=now_ms()?;
             if let Some(first)=evidence["reconcile_fault_ms"].as_i64() {
                 if now.saturating_sub(first)>=30_000 {
-                    gate.request_stop(Path::new(&repository),&session).map_err(|_|storage_fault())?;
+                    gate.request_stop(Path::new(&repository),&session).map_err(storage_fault_detail)?;
                     crate::outbox::finish(gate,&config,&run,&json!({
                         "run_id":run,"project":project,"session_id":if session.is_empty(){Value::Null}else{json!(session)},
                         "status":"NEEDS_REVIEW","reason":"reconciliation_unavailable_30_seconds_stop_unverified",
                         "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null
-                    }),now).map_err(|_|storage_fault())?;
+                    }),now).map_err(storage_fault_detail)?;
                 }
             }else{
                 evidence["reconcile_fault_ms"]=json!(now);
                 gate.connection().execute("UPDATE scheduled_runs SET evidence=?2 WHERE run_id=?1",params![run,evidence.to_string()])
-                    .map_err(|_|storage_fault())?;
+                    .map_err(storage_fault_detail)?;
             }
         }
         Ok(())
@@ -1650,7 +2652,7 @@ pub(super) async fn fault(app: &App) -> std::result::Result<(), Fault> {
 pub(super) async fn healthy(app: &App) -> std::result::Result<(), Fault> {
     with_gate(app,|gate|{
         gate.connection().execute("UPDATE scheduled_runs SET evidence=json_remove(evidence,'$.reconcile_fault_ms') WHERE result IS NULL AND json_type(evidence,'$.reconcile_fault_ms') IS NOT NULL",[])
-            .map_err(|_|storage_fault())?;
+            .map_err(storage_fault_detail)?;
         Ok(())
     }).await
 }
@@ -1783,6 +2785,29 @@ mod tests {
     }
 
     #[test]
+    fn final_response_uses_latest_assistant_text_parts() {
+        let messages = vec![
+            json!({"type":"assistant","content":[{"type":"text","text":"结算链路 OK\nPASS 1"}]}),
+            json!({"type":"assistant","content":[{"type":"tool","name":"read"}]}),
+            json!({"type":"assistant","content":[{"type":"reasoning","text":"thinking"}]}),
+        ];
+        assert_eq!(latest_assistant_text(&messages), "结算链路 OK\nPASS 1");
+        let parts = vec![json!({"type":"assistant","parts":[{"type":"text","text":"from parts"}]})];
+        assert_eq!(latest_assistant_text(&parts), "from parts");
+        assert!(
+            latest_assistant_text(&[
+                json!({"type":"assistant","content":[{"type":"reasoning","text":"x"}]})
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            bounded_result_summary(&"a".repeat(2500)).chars().count(),
+            2000
+        );
+        assert!(bounded_result_summary(&"a".repeat(2500)).ends_with('…'));
+    }
+
+    #[test]
     fn terminal_lookup_tolerates_a_bounded_snapshot_window() {
         let window = vec![
             serde_json::json!({"id":"idle","type":"idle","outcome":"succeeded","time":{"created":500}}),
@@ -1907,6 +2932,76 @@ mod tests {
         assert_eq!(
             evidence["result_file"].as_str().unwrap(),
             directory.join("autocal-result.json").to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn stalled_phase_watchdog_covers_transient_phases() {
+        assert!(!stalled_phase(
+            "PREPARING",
+            PREPARATION_RECOVERY_TIMEOUT_MS - 1
+        ));
+        assert!(stalled_phase("PREPARING", PREPARATION_RECOVERY_TIMEOUT_MS));
+        assert!(!stalled_phase(
+            "DISPATCHING",
+            DISPATCH_RECOVERY_TIMEOUT_MS - 1
+        ));
+        assert!(stalled_phase("DISPATCHING", DISPATCH_RECOVERY_TIMEOUT_MS));
+        assert!(!stalled_phase("VERIFYING", VERIFYING_STALE_MS - 1));
+        assert!(stalled_phase("VERIFYING", VERIFYING_STALE_MS));
+        assert!(!stalled_phase("EXECUTING", i64::MAX));
+        assert!(!stalled_phase("SUCCEEDED", i64::MAX));
+    }
+
+    #[test]
+    fn prompt_marker_finds_delivered_user_message_only() {
+        let marker = prompt_marker("run123");
+        let messages = vec![
+            json!({"id":"msg_assistant","type":"assistant","text":"AutoCal run run123. summary"}),
+            json!({"id":"msg_user","type":"user","text":"AutoCal run run123. Work only on this project"}),
+        ];
+        assert_eq!(
+            marked_message_id(&messages, &marker, true).as_deref(),
+            Some("msg_user")
+        );
+        let parts = vec![json!({
+            "id":"msg_parts","type":"user",
+            "content":[{"type":"text","text":"prefix AutoCal run run123. suffix"}]
+        })];
+        assert_eq!(
+            marked_message_id(&parts, &marker, true).as_deref(),
+            Some("msg_parts")
+        );
+        assert!(marked_message_id(&messages, &prompt_marker("other"), true).is_none());
+        assert!(marked_message_id(&messages[..1], &marker, true).is_none());
+    }
+
+    #[test]
+    fn interrupted_preparation_rebuilds_attachment_prompt_inputs() {
+        let instruction = Instruction {
+            start_ms: 0,
+            project: "demo".into(),
+            summary: "task".into(),
+            text: "task".into(),
+            local: false,
+            attachments: vec![crate::calendar::Attachment {
+                file_url: "https://drive.example/id".into(),
+                title: "plan.pdf".into(),
+                mime_type: "application/pdf".into(),
+                file_id: "id".into(),
+            }],
+        };
+        let evidence =
+            json!({"attachments":[{"index":0,"status":"downloaded","file":"01-plan.pdf"}]});
+        let delivered = deliverable_attachments(&instruction, Path::new("/private/run"), &evidence);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0].local,
+            Path::new("/private/run/incoming/attachments/01-plan.pdf")
+        );
+        let failed = json!({"attachments":[{"index":0,"status":"failed","reason":"x"}]});
+        assert!(
+            deliverable_attachments(&instruction, Path::new("/private/run"), &failed).is_empty()
         );
     }
 
