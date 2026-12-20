@@ -449,7 +449,7 @@ impl Gate {
         let recoverable = {
             let mut query = self.0.prepare(
                 "SELECT generation, repository, pid, identities FROM supervisor_generations
-                 WHERE phase = 'STOPPING' AND quiescent = 1",
+                 WHERE phase IN ('STOPPING', 'BLOCKED') AND quiescent = 1",
             )?;
             query
                 .query_map([], |row| {
@@ -615,7 +615,7 @@ impl Gate {
         let repository = Self::repository_key(&stopped.repository)?;
         let (run, token): (Option<String>, Option<String>) = transaction.query_row(
             "SELECT run_id, lease_token FROM supervisor_generations
-             WHERE generation = ?1 AND repository = ?2 AND phase = 'STOPPING' AND quiescent = 1",
+             WHERE generation = ?1 AND repository = ?2 AND phase IN ('STOPPING', 'BLOCKED') AND quiescent = 1",
             params![stopped.generation, &repository],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;

@@ -802,6 +802,36 @@ mod tests {
     }
 
     #[test]
+    fn restart_recovers_quiescent_blocked_generation_only_when_absent() {
+        let (root, gate, mut owner) = fixture("exec sleep 60");
+        gate.generation_quiescent(owner.generation()).unwrap();
+        gate.generation_stopping(owner.generation()).unwrap();
+        gate.generation_observed(
+            owner.generation(),
+            owner.pid(),
+            &serde_json::to_string(&owner.known).unwrap(),
+            true,
+        )
+        .unwrap();
+        let repository = owner.repository.clone();
+        gate.recover().unwrap();
+        assert_eq!(
+            gate.inspect(&repository).unwrap()["blocked"],
+            true,
+            "a live owned process must keep the generation quarantined"
+        );
+        owner.child.kill().unwrap();
+        owner.child.wait().unwrap();
+        owner.stopped = true;
+        drop(owner);
+        drop(gate);
+        let reopened = Gate::open(&root.path().join("gate")).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(reopened.inspect(&repository).unwrap()["blocked"], false);
+        assert!(reopened.begin_generation(&repository).is_ok());
+    }
+
+    #[test]
     fn crash_before_quiescence_and_identity_mismatch_remain_quarantined() {
         let (root, gate, mut owner) = fixture("exec sleep 60");
         owner.known.get_mut(&owner.pid()).unwrap().start = "reused".to_owned();
