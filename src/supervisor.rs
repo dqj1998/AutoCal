@@ -100,6 +100,33 @@ fn zombie(identity: &Identity) -> bool {
     identity.state.starts_with('Z')
 }
 
+/// Signals one confirmed owned process group.
+///
+/// On macOS `killpg` returns `EPERM` instead of `ESRCH` when every remaining
+/// member of the target group is a zombie (already exited, not yet reaped).
+/// A process can exit between the snapshot that selected this group and the
+/// signal itself, so re-check the live snapshot after `EPERM`: if no non-zombie
+/// process remains in the group it is already stopped. A live survivor that
+/// cannot be signalled is still a verification failure.
+fn signal_owned_group(group: u32, signal: rustix::process::Signal) -> Result<()> {
+    let pid = rustix::process::Pid::from_raw(group as i32).ok_or("invalid owned process group")?;
+    match rustix::process::kill_process_group(pid, signal) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => {
+            if error == rustix::io::Errno::PERM {
+                let live = snapshot()?;
+                if !live
+                    .values()
+                    .any(|identity| identity.group == group && !zombie(identity))
+                {
+                    return Ok(());
+                }
+            }
+            Err(format!("owned group signal {signal:?} failed: {error}").into())
+        }
+    }
+}
+
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -513,14 +540,7 @@ impl Supervisor {
                 break;
             }
             for group in active {
-                let group = rustix::process::Pid::from_raw(group as i32)
-                    .ok_or("invalid owned process group")?;
-                match rustix::process::kill_process_group(group, signal) {
-                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                    Err(error) => {
-                        return Err(format!("owned group signal {signal:?} failed: {error}").into());
-                    }
-                }
+                signal_owned_group(group, signal)?;
             }
             let until = Instant::now() + Duration::from_millis(800);
             while Instant::now() < until {
@@ -904,6 +924,32 @@ mod tests {
             proof.is_some(),
             "an unreaped zombie must not block generation recovery"
         );
+        let _ = child.try_wait();
+    }
+
+    #[test]
+    fn zombie_only_process_group_permission_error_counts_as_stopped() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let live = snapshot().unwrap();
+            if live.get(&pid).is_some_and(zombie) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "child never became a zombie");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let live = snapshot().unwrap();
+        assert_eq!(live[&pid].group, pid, "private group not established");
+        // macOS returns EPERM for killpg when only unreaped zombies remain in
+        // the group. That already-stopped group must verify as gone rather than
+        // quarantining the generation and repository lease.
+        signal_owned_group(pid, rustix::process::Signal::KILL).unwrap();
         let _ = child.try_wait();
     }
 
