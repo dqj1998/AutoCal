@@ -895,3 +895,160 @@ async fn durable_intent_write_failure_prevents_network_mutation_and_live_state_i
     assert_eq!(fake.patches.get(), 0);
     assert_eq!(phase(&ledger, &config, "original"), "CANDIDATE");
 }
+
+#[tokio::test]
+async fn new_occurrence_reclaims_inherited_terminal_markers_from_another_event() {
+    let (_root, config, ledger) = fixture();
+    crate::outbox::initialize(&ledger.gate).unwrap();
+    let old = event("old-occurrence", NOW - 60_000);
+    let fake = Fake::new(vec![old]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "old-occurrence"), "CLAIMED");
+    let old_run: String = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id FROM event_instances WHERE event_id='old-occurrence'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute(
+            "INSERT INTO scheduled_runs(run_id,result,created_ms,updated_ms) VALUES(?1,'{}',?2,?2)",
+            rusqlite::params![old_run, NOW],
+        )
+        .unwrap();
+
+    let mut next = event("new-occurrence", NOW);
+    {
+        let private = &mut next.extended_properties.private;
+        private.insert("autocal.claimant".into(), config.claimant.clone());
+        private.insert("autocal.run_id".into(), old_run.clone());
+        private.insert("autocal.result_run".into(), old_run.clone());
+        private.insert("autocal.state".into(), "UNVERIFIED".into());
+        private.insert("autocal.progress".into(), "EXECUTING".into());
+        private.insert("user.key".into(), "preserved".into());
+    }
+    fake.events.borrow_mut().push(next.clone());
+    fake.listed.borrow_mut().push(next);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    assert_eq!(phase(&ledger, &config, "new-occurrence"), "CANDIDATE");
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "new-occurrence"), "CLAIMED");
+    let events = fake.events.borrow();
+    let private = &events
+        .iter()
+        .find(|event| event.id == "new-occurrence")
+        .unwrap()
+        .extended_properties
+        .private;
+    assert_eq!(
+        private.get("autocal.state").map(String::as_str),
+        Some("CLAIMED")
+    );
+    assert_eq!(
+        private.get("autocal.claimant").map(String::as_str),
+        Some(config.claimant.as_str())
+    );
+    assert_ne!(private.get("autocal.run_id"), Some(&old_run));
+    assert_eq!(
+        private.get("user.key").map(String::as_str),
+        Some("preserved")
+    );
+    assert!(private.get("autocal.result_run").is_none());
+    assert!(private.get("autocal.progress").is_none());
+}
+
+#[tokio::test]
+async fn new_occurrence_keeps_inherited_live_markers_blocked() {
+    let (_root, config, ledger) = fixture();
+    crate::outbox::initialize(&ledger.gate).unwrap();
+    let old = event("live-source", NOW - 60_000);
+    let fake = Fake::new(vec![old]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    let old_run: String = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id FROM event_instances WHERE event_id='live-source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let mut next = event("copied-live", NOW);
+    {
+        let private = &mut next.extended_properties.private;
+        private.insert("autocal.claimant".into(), config.claimant.clone());
+        private.insert("autocal.run_id".into(), old_run);
+        private.insert("autocal.state".into(), "CLAIMED".into());
+    }
+    fake.events.borrow_mut().push(next.clone());
+    fake.listed.borrow_mut().push(next);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "copied-live"), "BLOCKED");
+    assert_eq!(fake.patches.get(), 1);
+}
+
+#[tokio::test]
+async fn same_event_terminal_markers_stay_blocked_without_reschedule() {
+    let (_root, config, ledger) = fixture();
+    crate::outbox::initialize(&ledger.gate).unwrap();
+    let fake = Fake::new(vec![event("same-terminal", NOW)]);
+    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    let run: String = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT run_id FROM event_instances WHERE event_id='same-terminal'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute(
+            "INSERT INTO scheduled_runs(run_id,result,created_ms,updated_ms) VALUES(?1,'{}',?2,?2)",
+            rusqlite::params![run, NOW],
+        )
+        .unwrap();
+    ledger
+        .gate
+        .connection()
+        .execute(
+            "UPDATE event_instances SET phase='CANDIDATE',reason='rediscovered' WHERE event_id='same-terminal'",
+            [],
+        )
+        .unwrap();
+    {
+        let mut events = fake.events.borrow_mut();
+        let private = &mut events[0].extended_properties.private;
+        private.insert("autocal.claimant".into(), config.claimant.clone());
+        private.insert("autocal.run_id".into(), run.clone());
+        private.insert("autocal.result_run".into(), run);
+        private.insert("autocal.state".into(), "UNVERIFIED".into());
+    }
+    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    assert_eq!(phase(&ledger, &config, "same-terminal"), "BLOCKED");
+    assert_eq!(fake.patches.get(), 1);
+}

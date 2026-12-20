@@ -513,6 +513,49 @@ pub(crate) async fn discover(
     }
 }
 
+/// Markers copied onto a new recurring-series occurrence (for example after a
+/// Google Calendar "this and following" edit) can point at the old occurrence's
+/// run. Reclaim them only when they belong to this claimant and that run is
+/// already terminal on a different event. Copied live claims and terminal
+/// markers on the same event stay blocked.
+fn inherited_terminal_markers(ledger: &Ledger, config: &Config, event: &Event) -> Result<bool> {
+    let properties = &event.extended_properties.private;
+    if properties.get("autocal.claimant") != Some(&config.claimant) {
+        return Ok(false);
+    }
+    let Some(run) = properties
+        .get("autocal.run_id")
+        .or_else(|| properties.get("autocal.result_run"))
+        .filter(|run| !run.is_empty())
+    else {
+        return Ok(false);
+    };
+    let owner: Option<String> = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT event_id FROM event_instances WHERE calendar_id=?1 AND run_id=?2",
+            params![config.calendar_id, run],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if owner.as_deref().is_none_or(|id| id == event.id) {
+        return Ok(false);
+    }
+    let terminal: bool = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduled_runs WHERE run_id=?1 AND result IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM completed_runs WHERE run_id=?1)",
+            [run],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    Ok(terminal)
+}
+
 pub(crate) async fn claim_candidates(
     calendar: &impl Calendar,
     config: &Config,
@@ -581,8 +624,14 @@ pub(crate) async fn claim_candidates(
         let has_markers = ["autocal.run_id", "autocal.state", "autocal.claimant"]
             .iter()
             .any(|key| event.extended_properties.private.contains_key(*key));
-        let reclaimable_markers = revived
-            && event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant);
+        let own_claimant =
+            event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant);
+        let inherited_stale = if has_markers && !revived && own_claimant {
+            inherited_terminal_markers(ledger, config, &event)?
+        } else {
+            false
+        };
+        let reclaimable_markers = (revived || inherited_stale) && own_claimant;
         if has_markers && !reclaimable_markers {
             ledger.state(
                 &config.calendar_id,
