@@ -321,10 +321,12 @@ impl GoogleCalendar {
         lower_ms: i64,
         page: Option<&str>,
     ) -> Result<Page> {
+        // Keep pages small enough that one response stays under the 8 MiB
+        // read_json cap even with full descriptions and recurring expansion.
         let mut request = self.client.get(self.url(&["events"])?).query(&[
             ("singleEvents", "true"),
             ("showDeleted", "false"),
-            ("maxResults", "2500"),
+            ("maxResults", "250"),
             ("timeMin", &timestamp(lower_ms)?),
         ]);
         if let Some(page) = page {
@@ -489,7 +491,7 @@ impl Calendar for GoogleCalendar {
         let mut request = self.client.get(self.url(&["events"])?).query(&[
             ("singleEvents", "true"),
             ("showDeleted", "true"),
-            ("maxResults", "2500"),
+            ("maxResults", "250"),
             ("timeMin", &timestamp(lower_ms)?),
             ("timeMax", &timestamp(upper_ms)?),
         ]);
