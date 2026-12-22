@@ -30,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
 const SNAPSHOT_SCHEMA: u32 = 1;
-const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_INSERT_EVENT_BYTES: usize = 1024 * 1024;
 const RESTORE_PREFIX: &str = "autocalrestore";
 const RESTORE_KEY: &str = "autocal.restore_id";
@@ -375,8 +375,13 @@ fn write_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|_| "backup_write_failed")?;
-    serde_json::to_writer(&mut file, value).map_err(|_| "backup_write_failed")?;
-    file.flush().map_err(|_| "backup_flush_failed")?;
+    {
+        // Unbuffered serde_json writes issue one syscall per token; large
+        // snapshots need the buffer to stay fast.
+        let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, &mut file);
+        serde_json::to_writer(&mut writer, value).map_err(|_| "backup_write_failed")?;
+        writer.flush().map_err(|_| "backup_flush_failed")?;
+    }
     file.as_file()
         .sync_all()
         .map_err(|_| "backup_sync_failed")?;
@@ -439,18 +444,15 @@ fn read_status(directory: &Path) -> BackupStatus {
 fn prune_snapshots(directory: &Path, retain: usize) -> Result<()> {
     // Ignore corrupt/unreadable files here: never delete what cannot be
     // verified, and never let one damaged history file block new backups.
+    // Keep only metadata so a large snapshot history does not pin every
+    // event list in memory while pruning.
     let mut snapshots = Vec::new();
     for path in snapshot_files(directory)? {
         if let Ok(snapshot) = load_snapshot(&path, None) {
-            snapshots.push((path, snapshot));
+            snapshots.push((path, snapshot.completed_at_ms, snapshot.events.is_empty()));
         }
     }
-    snapshots.sort_by(|left, right| {
-        left.1
-            .completed_at_ms
-            .cmp(&right.1.completed_at_ms)
-            .then_with(|| left.0.cmp(&right.0))
-    });
+    snapshots.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
     if snapshots.is_empty() {
         return Ok(());
     }
@@ -463,14 +465,14 @@ fn prune_snapshots(directory: &Path, retain: usize) -> Result<()> {
     if let Some(index) = snapshots
         .iter()
         .enumerate()
-        .filter(|(_, (_, snapshot))| !snapshot.events.is_empty())
-        .max_by_key(|(_, (_, snapshot))| snapshot.completed_at_ms)
+        .filter(|(_, (_, _, empty))| !*empty)
+        .max_by_key(|(_, (_, completed_at_ms, _))| *completed_at_ms)
         .map(|(index, _)| index)
     {
         keep.insert(index);
     }
     let mut removed = false;
-    for (index, (path, _)) in snapshots.into_iter().enumerate() {
+    for (index, (path, _, _)) in snapshots.into_iter().enumerate() {
         if !keep.contains(&index) && fs::remove_file(&path).is_ok() {
             removed = true;
         }
