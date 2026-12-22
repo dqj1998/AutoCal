@@ -94,10 +94,15 @@ rule applies to a named project with `"sandbox": true`.
 
 A title starting with `[local]` (case-insensitive, for example `[LOCAL] Fix
 tests`) explicitly opts a direct task out of the per-run sandbox: the run uses
-the `direct.workspace` live directory, requires a clean worktree, and rejects
-with `dirty_worktree_automatic_execution_refused` otherwise. The `[local]`
-marker is stripped from the task summary and the direct block must still be
-configured. Without the marker, direct tasks stay sandboxed.
+the `direct.workspace` live directory. Before an automatic non-sandboxed run
+(including `[local]` tasks), any leftover non-ignored worktree changes are
+committed first with an `AutoCal auto-commit dirty worktree before run <run>`
+message so stale task outputs do not block scheduling; the commit id is kept in
+run evidence as `auto_commit`. If staging/committing fails or an in-progress Git
+operation is detected, the run is rejected with `dirty_worktree_autocommit_*`
+rather than continuing. The `[local]` marker is stripped from the task summary
+and the direct block must still be configured. Without the marker, direct
+tasks stay sandboxed.
 
 ### Browser publishing runs
 

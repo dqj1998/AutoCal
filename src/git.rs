@@ -90,6 +90,58 @@ pub(crate) fn clean(repository: &Path) -> Result<bool> {
     .is_empty())
 }
 
+/// Commit every non-ignored change in a dirty worktree before an automatic
+/// run, so leftover task outputs do not block future scheduled execution.
+/// Returns the new commit id when a commit was created.
+pub(crate) fn autocommit(repository: &Path, run: &str) -> Result<Option<String>> {
+    if clean(repository)? {
+        return Ok(None);
+    }
+    for marker in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "BISECT_LOG",
+    ] {
+        let bytes = query(repository, &["rev-parse", "--git-path", marker])?;
+        let path = std::str::from_utf8(&bytes)
+            .map_err(|_| "dirty_worktree_autocommit_failed:state_path_invalid")?
+            .trim();
+        if !path.is_empty() && repository.join(path).exists() {
+            return Err("dirty_worktree_autocommit_in_progress".into());
+        }
+    }
+    query(repository, &["add", "-A"])
+        .map_err(|error| format!("dirty_worktree_autocommit_failed:{error}"))?;
+    let staged = query(repository, &["diff", "--cached", "--name-only"])
+        .map_err(|error| format!("dirty_worktree_autocommit_failed:{error}"))?;
+    if staged.is_empty() {
+        return Err("dirty_worktree_autocommit_failed:nothing_staged".into());
+    }
+    let message = format!("AutoCal auto-commit dirty worktree before run {run}");
+    query(
+        repository,
+        &[
+            "-c",
+            "user.name=AutoCal",
+            "-c",
+            "user.email=autocal@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            &message,
+        ],
+    )
+    .map_err(|error| format!("dirty_worktree_autocommit_failed:{error}"))?;
+    let after = head(repository)?;
+    if !clean(repository)? {
+        return Err("dirty_worktree_autocommit_failed:worktree_still_dirty".into());
+    }
+    Ok(Some(after))
+}
+
 fn counts(bytes: &[u8]) -> Value {
     let mut files = 0u64;
     let mut added = 0u64;
@@ -193,5 +245,38 @@ mod tests {
         let stats = statistics(root.path(), &before).unwrap();
         assert_eq!(stats["worktree"]["files"], 1);
         assert!(!root.path().join("SHOULD_NOT_EXIST").exists());
+    }
+
+    #[test]
+    fn autocommit_commits_leftovers_without_configured_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(command(root.path()).args(args).status().unwrap().success());
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "fixture@example.com"]);
+        git(&["config", "user.name", "Fixture"]);
+        std::fs::write(root.path().join("tracked"), "one\n").unwrap();
+        git(&["add", "tracked"]);
+        git(&["commit", "--quiet", "-m", "fixture"]);
+        git(&["config", "--unset", "user.email"]);
+        git(&["config", "--unset", "user.name"]);
+        let before = head(root.path()).unwrap();
+        assert_eq!(autocommit(root.path(), "run-1").unwrap(), None);
+        std::fs::write(root.path().join("leftover"), "preserve").unwrap();
+        std::fs::write(root.path().join("tracked"), "two\n").unwrap();
+        let after = autocommit(root.path(), "run-1").unwrap().unwrap();
+        assert_ne!(after, before);
+        assert_eq!(head(root.path()).unwrap(), after);
+        assert!(clean(root.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("leftover")).unwrap(),
+            "preserve"
+        );
+        let log = query(root.path(), &["log", "-1", "--pretty=%s"]).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap().trim(),
+            "AutoCal auto-commit dirty worktree before run run-1"
+        );
     }
 }

@@ -636,15 +636,18 @@ async fn admit_candidate(
     };
     let git_workspace = workspace.clone();
     let require_clean = !sandboxed;
+    let git_run = run.clone();
     let git = tokio::task::spawn_blocking(move || {
-        if require_clean && !crate::git::clean(&git_workspace)? {
-            return Err("dirty_worktree_automatic_execution_refused".into());
-        }
-        crate::git::head(&git_workspace)
+        let autocommit = if require_clean {
+            crate::git::autocommit(&git_workspace, &git_run)?
+        } else {
+            None
+        };
+        Ok::<(String, Option<String>), String>((crate::git::head(&git_workspace)?, autocommit))
     })
     .await
     .map_err(storage_fault_detail)?;
-    let head = match git {
+    let (head, autocommit) = match git {
         Ok(head) => head,
         Err(reason) => {
             let result = json!({"run_id":run,"status":"REJECTED","reason":reason,"session_id":null,
@@ -665,6 +668,7 @@ async fn admit_candidate(
         result_directory(publish, &workspace, &run).map_err(storage_fault_detail)?;
     }
     let mut evidence = json!({"checks":[],"session_creation_intent":true,"before_head":head,
+        "auto_commit":autocommit,
         "workspace":workspace.to_string_lossy(),
         "browser_slot":browser_slot.clone(),
         "verification_version":settings.verification_version,

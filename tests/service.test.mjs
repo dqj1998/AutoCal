@@ -504,16 +504,22 @@ test("real locked OpenCode executes the entire automatic path against a local de
   }
 });
 
-test("dirty automatic admission refuses without prompt, preserves files, and still delivers a rejection", { timeout: 40_000 }, async () => {
+test("dirty automatic admission auto-commits leftover changes, preserves files, and runs the task", { timeout: 40_000 }, async () => {
   const f = await fixture();
   try {
+    const before = spawnSync("/usr/bin/git", ["-C", f.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
     writeFileSync(join(f.repo, "untracked"), "preserve");
     f.setEvents([f.event("dirty", "fixture success")]); await f.start();
     const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
-    assert.equal(result.status, "REJECTED"); assert.equal(result.session_id, null);
-    assert.match(result.reason, /dirty_worktree/);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.notEqual(result.session_id, null);
     assert.equal(readFileSync(join(f.repo, "untracked"), "utf8"), "preserve");
-    assert.equal(existsSync(join(f.directory, "runtime/data/synthetic-service.json")), false);
+    const after = spawnSync("/usr/bin/git", ["-C", f.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    assert.notEqual(after, before);
+    assert.equal(spawnSync("/usr/bin/git", ["-C", f.repo, "status", "--porcelain"], { encoding: "utf8" }).stdout, "");
+    const evidence = JSON.parse(f.query("SELECT evidence FROM scheduled_runs WHERE result IS NOT NULL")[0].evidence);
+    assert.equal(evidence.auto_commit, after);
+    assert.equal(result.git.before, after);
   } finally { await f.close(); }
 });
 
