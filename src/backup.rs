@@ -441,6 +441,47 @@ fn read_status(directory: &Path) -> BackupStatus {
         .unwrap_or_default()
 }
 
+/// Read only the small metadata prefix of a snapshot for retention/anomaly
+/// decisions. Full JSON validation stays in `load_snapshot` (restore/tests);
+/// hourly pruning must not re-parse every 100 MB snapshot on slow disks.
+fn snapshot_meta(path: &Path) -> Result<(i64, usize)> {
+    let file = fs::File::open(path).map_err(|_| "backup_file_unavailable")?;
+    use std::io::Read;
+    let mut prefix = vec![0_u8; 4096];
+    let mut handle = file;
+    let mut filled = 0usize;
+    loop {
+        match handle.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled == prefix.len() {
+                    break;
+                }
+            }
+            Err(_) => return Err("backup_file_read_failed".into()),
+        }
+    }
+    let text = String::from_utf8_lossy(&prefix[..filled]);
+    let field = |name: &str| -> Result<i64> {
+        let key = format!("\"{name}\":");
+        let start = text
+            .find(&key)
+            .ok_or_else(|| "backup_meta_missing".to_owned())?
+            + key.len();
+        let digits: String = text[start..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse().map_err(|_| "backup_meta_invalid".to_owned())
+    };
+    let completed_at_ms = field("completed_at_ms")?;
+    let event_count =
+        usize::try_from(field("event_count")?).map_err(|_| "backup_meta_invalid".to_owned())?;
+    Ok((completed_at_ms, event_count))
+}
+
 fn prune_snapshots(directory: &Path, retain: usize) -> Result<()> {
     // Ignore corrupt/unreadable files here: never delete what cannot be
     // verified, and never let one damaged history file block new backups.
@@ -448,8 +489,8 @@ fn prune_snapshots(directory: &Path, retain: usize) -> Result<()> {
     // event list in memory while pruning.
     let mut snapshots = Vec::new();
     for path in snapshot_files(directory)? {
-        if let Ok(snapshot) = load_snapshot(&path, None) {
-            snapshots.push((path, snapshot.completed_at_ms, snapshot.events.is_empty()));
+        if let Ok((completed_at_ms, event_count)) = snapshot_meta(&path) {
+            snapshots.push((path, completed_at_ms, event_count == 0));
         }
     }
     snapshots.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -591,11 +632,13 @@ async fn sync_inner(
         events.push(value);
     }
     let snapshot = Snapshot::build(calendar_id.to_owned(), now_ms, now_ms, events);
-    let previous = load_snapshot(&directory.join("latest.json"), Some(calendar_id)).ok();
-    let anomaly = previous.as_ref().and_then(|previous| {
-        if previous.event_count > 0 && snapshot.event_count == 0 {
+    let previous_count = snapshot_meta(&directory.join("latest.json"))
+        .ok()
+        .map(|(_, count)| count);
+    let anomaly = previous_count.and_then(|previous_count| {
+        if previous_count > 0 && snapshot.event_count == 0 {
             Some("calendar_backup_now_empty_previous_snapshot_retained".to_string())
-        } else if previous.event_count >= 4 && snapshot.event_count * 2 < previous.event_count {
+        } else if previous_count >= 4 && snapshot.event_count * 2 < previous_count {
             Some(
                 "calendar_backup_event_count_dropped_sharply_previous_snapshot_retained"
                     .to_string(),

@@ -267,6 +267,10 @@ async fn backup_sync_is_read_only_paginated_atomic_and_versioned() {
     assert_eq!(fake.writes(), 0, "backup sync must never write Calendar");
     let latest = load_snapshot(&config.backup_directory().join("latest.json"), None).unwrap();
     assert_eq!(latest.event_count, 2);
+    assert_eq!(
+        snapshot_meta(&config.backup_directory().join("latest.json")).unwrap(),
+        (latest.completed_at_ms, latest.event_count)
+    );
     assert_eq!(latest.events[0]["id"], "a");
     assert_eq!(latest.events[1]["id"], "b");
     assert_eq!(

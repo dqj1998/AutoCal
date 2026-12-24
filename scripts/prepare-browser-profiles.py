@@ -47,6 +47,9 @@ DEFAULT_EXCLUDES = (
     "blob_storage",
     "Sessions",
     "Sessions_Encrypted",
+    # Extension storage carries BrowserSkill's instance id/label; dropping it
+    # gives each cloned profile a fresh instance id and avoids duplicate ids.
+    "Local Extension Settings",
 )
 
 
