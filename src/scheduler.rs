@@ -39,7 +39,6 @@ impl Source {
         match fixture {
             Some(path) => Ok(Self::Fixture(path.join("calendar.json"))),
             None => Ok(Self::Google(Box::new(GoogleCalendar::new(
-                config.calendar_id.clone(),
                 config
                     .oauth
                     .as_ref()
@@ -57,27 +56,33 @@ fn load(path: &Path) -> Result<Fixture> {
 }
 
 impl Calendar for Source {
-    async fn access(&self) -> Result<Vec<AccessRule>> {
+    async fn access(&self, calendar: &str) -> Result<Vec<AccessRule>> {
         match self {
             Self::Unavailable => Err("calendar_credentials_unavailable".into()),
-            Self::Google(client) => client.access().await,
+            Self::Google(client) => client.access(calendar).await,
             Self::Fixture(path) => Ok(load(path)?.access),
         }
     }
-    async fn list(&self, lower: i64, upper: i64, page: Option<&str>) -> Result<Page> {
+    async fn list(
+        &self,
+        calendar: &str,
+        lower: i64,
+        upper: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
         match self {
             Self::Unavailable => Err("calendar_credentials_unavailable".into()),
-            Self::Google(client) => client.list(lower, upper, page).await,
+            Self::Google(client) => client.list(calendar, lower, upper, page).await,
             Self::Fixture(path) => Ok(Page {
                 items: load(path)?.events,
                 next_page_token: None,
             }),
         }
     }
-    async fn get(&self, id: &str) -> Result<Event> {
+    async fn get(&self, calendar: &str, id: &str) -> Result<Event> {
         match self {
             Self::Unavailable => Err("calendar_credentials_unavailable".into()),
-            Self::Google(client) => client.get(id).await,
+            Self::Google(client) => client.get(calendar, id).await,
             Self::Fixture(path) => load(path)?
                 .events
                 .into_iter()
@@ -87,18 +92,20 @@ impl Calendar for Source {
     }
     async fn claim(
         &self,
+        calendar: &str,
         event: &Event,
         properties: BTreeMap<String, String>,
         description: &str,
     ) -> std::result::Result<(), PatchError> {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
-            Self::Google(client) => client.claim(event, properties, description).await,
+            Self::Google(client) => client.claim(calendar, event, properties, description).await,
             Self::Fixture(path) => fixture_patch(path, event, Some(description), properties, None),
         }
     }
     async fn result(
         &self,
+        calendar: &str,
         event: &Event,
         description: &str,
         properties: BTreeMap<String, String>,
@@ -106,31 +113,44 @@ impl Calendar for Source {
     ) -> std::result::Result<(), PatchError> {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
-            Self::Google(client) => client.result(event, description, properties, end).await,
+            Self::Google(client) => {
+                client
+                    .result(calendar, event, description, properties, end)
+                    .await
+            }
             Self::Fixture(path) => fixture_patch(path, event, Some(description), properties, end),
         }
     }
-    async fn list_upcoming(&self, _lower_ms: i64, _page: Option<&str>) -> Result<Page> {
+    async fn list_upcoming(
+        &self,
+        calendar: &str,
+        lower_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
         match self {
             Self::Unavailable => Err("calendar_credentials_unavailable".into()),
-            Self::Google(client) => client.list_upcoming_raw(_lower_ms, _page).await,
+            Self::Google(client) => client.list_upcoming_raw(calendar, lower_ms, page).await,
             Self::Fixture(path) => Ok(Page {
                 items: load(path)?.events,
                 next_page_token: None,
             }),
         }
     }
-    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
+    async fn lookup(&self, calendar: &str, id: &str) -> Result<Option<Event>> {
         match self {
             Self::Unavailable => Err("calendar_credentials_unavailable".into()),
-            Self::Google(client) => client.lookup_raw(id).await,
+            Self::Google(client) => client.lookup_raw(calendar, id).await,
             Self::Fixture(path) => Ok(load(path)?.events.into_iter().find(|event| event.id == id)),
         }
     }
-    async fn insert(&self, event: &Value) -> std::result::Result<Event, PatchError> {
+    async fn insert(
+        &self,
+        calendar: &str,
+        event: &Value,
+    ) -> std::result::Result<Event, PatchError> {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
-            Self::Google(client) => client.insert_event(event).await,
+            Self::Google(client) => client.insert_event(calendar, event).await,
             Self::Fixture(path) => {
                 let mut fixture = load(path).map_err(|_| PatchError::Unknown)?;
                 let id = event["id"].as_str().ok_or(PatchError::Rejected(400))?;
@@ -271,12 +291,30 @@ pub(crate) fn worker(
                     && !matches!(source, Source::Unavailable)
                     && clock.is_ok()
                 {
-                    let scan = async {
-                        discover(&source, &config, &ledger, now).await?;
-                        claim_candidates(&source, &config, &ledger, clock_now).await
+                    let mut scan_failed = false;
+                    for calendar_id in config.calendar_ids() {
+                        let scan = async {
+                            discover(&source, &calendar_id, &config, &ledger, now).await?;
+                            claim_candidates(
+                                &source,
+                                &calendar_id,
+                                &config,
+                                &ledger,
+                                || clock_now(),
+                            )
+                            .await
+                        }
+                        .await;
+                        if let Err(reason) = scan {
+                            scan_failed = true;
+                            crate::ops::log_detail(
+                                &config,
+                                "calendar_discovery_or_claim_failed_per_calendar",
+                                &format!("{calendar_id}:{reason}"),
+                            );
+                        }
                     }
-                    .await;
-                    if scan.is_err() {
+                    if scan_failed {
                         crate::ops::log(
                             &config,
                             "calendar_discovery_or_claim_paused_delivery_independent",
@@ -291,22 +329,40 @@ pub(crate) fn worker(
                             * 1000;
                 }
                 if now >= next_backup && !matches!(source, Source::Unavailable) {
-                    match crate::backup::sync(&source, &config, now).await {
-                        Ok(summary) => {
-                            if backup_fault_alerted {
-                                crate::ops::log(&config, "calendar_backup_recovered");
+                    let mut backup_failed: Option<String> = None;
+                    for calendar_id in config.calendar_ids() {
+                        match crate::backup::sync(&source, &config, &calendar_id, now).await {
+                            Ok(summary) => {
+                                if let Some(anomaly) = &summary.anomaly {
+                                    crate::ops::log_detail(
+                                        &config,
+                                        "calendar_backup_anomaly",
+                                        &format!("{calendar_id}:{anomaly}"),
+                                    );
+                                }
                             }
-                            if let Some(anomaly) = &summary.anomaly {
-                                crate::ops::log_detail(&config, "calendar_backup_anomaly", anomaly);
+                            Err(reason) => {
+                                crate::ops::log_detail(
+                                    &config,
+                                    "calendar_backup_failed_per_calendar",
+                                    &format!("{calendar_id}:{reason}"),
+                                );
+                                if backup_failed.is_none() {
+                                    backup_failed = Some(reason);
+                                }
                             }
-                            backup_fault_alerted = false;
                         }
-                        Err(reason) => {
-                            if !backup_fault_alerted {
-                                backup_fault_alerted = true;
-                                crate::ops::log_detail(&config, "calendar_backup_failed", &reason);
-                            }
+                    }
+                    if let Some(reason) = backup_failed {
+                        if !backup_fault_alerted {
+                            backup_fault_alerted = true;
+                            crate::ops::log_detail(&config, "calendar_backup_failed", &reason);
                         }
+                    } else {
+                        if backup_fault_alerted {
+                            crate::ops::log(&config, "calendar_backup_recovered");
+                        }
+                        backup_fault_alerted = false;
                     }
                     next_backup = now.saturating_add(config.backup_interval_ms());
                 }
@@ -338,23 +394,23 @@ pub(crate) fn worker(
 
 fn finalize_unexecuted(ledger: &Ledger, config: &Config, now: i64) -> Result<()> {
     let rows=ledger.gate.connection().prepare(
-        "SELECT event_id,phase,reason FROM event_instances WHERE phase IN ('REJECTED','MISSED','CANCELLED','BLOCKED','NEEDS_REVIEW')
+        "SELECT calendar_id,event_id,phase,reason FROM event_instances WHERE phase IN ('REJECTED','MISSED','CANCELLED','BLOCKED','NEEDS_REVIEW')
          AND NOT EXISTS(SELECT 1 FROM scheduled_runs s WHERE s.run_id=event_instances.run_id)")
         .map_err(|_|"unexecuted_query_failed")?
-        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
         .map_err(|_|"unexecuted_query_failed")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"unexecuted_query_failed")?;
-    for (event, phase, reason) in rows {
+    for (calendar_id, event, phase, reason) in rows {
         let tx = ledger
             .gate
             .connection()
             .unchecked_transaction()
             .map_err(|_| "unexecuted_transaction_failed")?;
         tx.execute("UPDATE event_instances SET run_id=coalesce(run_id,lower(hex(randomblob(16)))) WHERE calendar_id=?1 AND event_id=?2",
-            rusqlite::params![config.calendar_id,event]).map_err(|_|"unexecuted_identity_failed")?;
+            rusqlite::params![calendar_id,event]).map_err(|_|"unexecuted_identity_failed")?;
         let run: String = tx
             .query_row(
                 "SELECT run_id FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
-                rusqlite::params![config.calendar_id, event],
+                rusqlite::params![calendar_id, event],
                 |r| r.get(0),
             )
             .map_err(|_| "unexecuted_identity_failed")?;

@@ -21,18 +21,18 @@ fn acceptance_scope_cannot_be_removed_or_changed_on_restart() {
         matches!(Ledger::open(&config),Err(reason) if reason=="acceptance_scope_cannot_change_for_existing_state")
     );
     let mut scoped = event("one", NOW);
-    assert!(validate(&config, &scoped).is_err());
+    assert!(validate(&config, &config.calendar_id, &scoped).is_err());
     scoped
         .extended_properties
         .private
         .insert("autocal.a9_nonce".into(), "a".repeat(32));
-    assert!(validate(&config, &scoped).is_ok());
+    assert!(validate(&config, &config.calendar_id, &scoped).is_ok());
     scoped.id = "two".into();
     assert!(
-        matches!(validate(&config,&scoped),Err(reason) if reason=="acceptance_report_only_event")
+        matches!(validate(&config,&config.calendar_id,&scoped),Err(reason) if reason=="acceptance_report_only_event")
     );
     scoped.id = "unrelated".into();
-    assert!(validate(&config, &scoped).is_err());
+    assert!(validate(&config, &config.calendar_id, &scoped).is_err());
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn attachment_metadata_is_carried_into_the_instruction() {
         },
         crate::calendar::Attachment::default(),
     ];
-    let (instruction, _) = validate(&config, &event).unwrap();
+    let (instruction, _) = validate(&config, &config.calendar_id, &event).unwrap();
     assert_eq!(instruction.attachments.len(), 1);
     assert_eq!(instruction.attachments[0].file_id, "abc_123");
     assert_eq!(instruction.attachments[0].title, "plan.pdf");
@@ -64,7 +64,7 @@ fn events_without_an_alias_route_to_the_direct_workspace() {
         .insert(crate::config::DIRECT_ALIAS.into(), direct);
     let mut event = event("direct", NOW);
     event.summary = "Write a generic report".into();
-    let (instruction, project) = validate(&config, &event).unwrap();
+    let (instruction, project) = validate(&config, &config.calendar_id, &event).unwrap();
     assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
     assert_eq!(instruction.summary, "Write a generic report");
     assert!(project.sandbox);
@@ -76,7 +76,7 @@ fn empty_description_falls_back_to_the_title() {
     let mut event = event("title-only", NOW);
     event.summary = "[demo] 清理HDD路径下及各个项目的旧发布包".into();
     event.description = String::new();
-    let (instruction, project) = validate(&config, &event).unwrap();
+    let (instruction, project) = validate(&config, &config.calendar_id, &event).unwrap();
     assert_eq!(instruction.project, "demo");
     assert_eq!(instruction.summary, "清理HDD路径下及各个项目的旧发布包");
     assert_eq!(instruction.text, "清理HDD路径下及各个项目的旧发布包");
@@ -89,7 +89,8 @@ fn empty_description_falls_back_to_the_title() {
     direct_config
         .projects
         .insert(crate::config::DIRECT_ALIAS.into(), direct);
-    let (instruction, project) = validate(&direct_config, &event).unwrap();
+    let (instruction, project) =
+        validate(&direct_config, &direct_config.calendar_id, &event).unwrap();
     assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
     assert_eq!(instruction.text, "Write a generic report");
     assert!(project.sandbox);
@@ -100,7 +101,7 @@ fn description_with_only_a_report_block_falls_back_to_the_title() {
     let (_root, config, _ledger) = fixture();
     let mut event = event("report-only", NOW);
     event.description = format!("{REPORT_START}old result{REPORT_END}");
-    let (instruction, _) = validate(&config, &event).unwrap();
+    let (instruction, _) = validate(&config, &config.calendar_id, &event).unwrap();
     assert_eq!(instruction.text, "Test configured checks");
 }
 
@@ -117,7 +118,8 @@ fn local_prefix_is_case_insensitive_and_routes_to_unsandboxed_direct() {
         let mut evt = event("local", NOW);
         evt.summary = format!("{prefix} 继续开发 AutoCal");
         evt.description = String::new();
-        let (instruction, project) = validate(&direct_config, &evt).unwrap();
+        let (instruction, project) =
+            validate(&direct_config, &direct_config.calendar_id, &evt).unwrap();
         assert_eq!(instruction.project, crate::config::DIRECT_ALIAS);
         assert_eq!(instruction.summary, "继续开发 AutoCal");
         assert_eq!(instruction.text, "继续开发 AutoCal");
@@ -127,7 +129,7 @@ fn local_prefix_is_case_insensitive_and_routes_to_unsandboxed_direct() {
     let mut evt = event("local-with-description", NOW);
     evt.summary = "[LOCAL] 开发任务".into();
     evt.description = "Implement the change".into();
-    let (instruction, _) = validate(&direct_config, &evt).unwrap();
+    let (instruction, _) = validate(&direct_config, &direct_config.calendar_id, &evt).unwrap();
     assert_eq!(instruction.summary, "开发任务");
     assert_eq!(instruction.text, "Implement the change");
     assert!(instruction.local);
@@ -136,13 +138,13 @@ fn local_prefix_is_case_insensitive_and_routes_to_unsandboxed_direct() {
     let mut evt = event("local-without-direct", NOW);
     evt.summary = "[local] 开发任务".into();
     assert!(matches!(
-        validate(&config, &evt),
+        validate(&config, &config.calendar_id, &evt),
         Err(reason) if reason == "unknown_project_alias"
     ));
     // A named alias never inherits local execution.
     let mut evt = event("named", NOW);
     evt.summary = "[demo] 开发任务".into();
-    let (instruction, project) = validate(&config, &evt).unwrap();
+    let (instruction, project) = validate(&config, &config.calendar_id, &evt).unwrap();
     assert!(!instruction.local);
     assert!(!project.sandbox);
 }
@@ -157,7 +159,7 @@ fn malformed_alias_still_requires_a_registered_alias() {
     let mut event = event("malformed", NOW);
     event.summary = "[demo Write a report".into();
     assert!(
-        matches!(validate(&config, &event), Err(reason) if reason == "title_requires_registered_alias")
+        matches!(validate(&config, &config.calendar_id, &event), Err(reason) if reason == "title_requires_registered_alias")
     );
 }
 
@@ -173,20 +175,22 @@ fn too_many_attachments_are_rejected_instead_of_silently_truncated() {
             file_id: format!("id-{index}"),
         })
         .collect();
-    assert!(matches!(validate(&config, &event), Err(reason) if reason == "too_many_attachments"));
+    assert!(
+        matches!(validate(&config, &config.calendar_id, &event), Err(reason) if reason == "too_many_attachments")
+    );
 }
 
 #[test]
 fn explicitly_marked_acceptance_event_cannot_execute_even_with_valid_project_and_source() {
     let (_root, config, _ledger) = fixture();
     let mut event = event("acceptance", NOW);
-    assert!(validate(&config, &event).is_ok());
+    assert!(validate(&config, &config.calendar_id, &event).is_ok());
     event
         .extended_properties
         .private
         .insert("autocal.acceptance".into(), "non-executing".into());
     assert!(
-        matches!(validate(&config,&event),Err(reason) if reason=="acceptance_events_are_never_executable")
+        matches!(validate(&config,&config.calendar_id,&event),Err(reason) if reason=="acceptance_events_are_never_executable")
     );
 }
 
@@ -200,7 +204,14 @@ fn calendar_self_owner_requires_a_separate_approved_writer() {
             value: Some(config.calendar_id.clone()),
         },
     };
-    assert!(access_allowed(&config, std::slice::from_ref(&self_owner)).is_err());
+    assert!(
+        access_allowed(
+            &config,
+            &config.calendar_id,
+            std::slice::from_ref(&self_owner)
+        )
+        .is_err()
+    );
     let human = AccessRule {
         role: "owner".into(),
         scope: AccessScope {
@@ -208,7 +219,14 @@ fn calendar_self_owner_requires_a_separate_approved_writer() {
             value: Some(config.allowed_writers[0].clone()),
         },
     };
-    assert!(access_allowed(&config, &[self_owner.clone(), human.clone()]).is_ok());
+    assert!(
+        access_allowed(
+            &config,
+            &config.calendar_id,
+            &[self_owner.clone(), human.clone()]
+        )
+        .is_ok()
+    );
     let foreign = AccessRule {
         scope: AccessScope {
             kind: "user".into(),
@@ -216,7 +234,47 @@ fn calendar_self_owner_requires_a_separate_approved_writer() {
         },
         ..self_owner.clone()
     };
-    assert!(access_allowed(&config, &[self_owner, human, foreign]).is_err());
+    assert!(access_allowed(&config, &config.calendar_id, &[self_owner, human, foreign]).is_err());
+}
+
+#[tokio::test]
+async fn additional_calendar_events_use_their_own_identity_and_ledger_key() {
+    let (_root, mut config, ledger) = fixture();
+    let second = "second@example.com".to_owned();
+    config.additional_calendar_ids = vec![second.clone()];
+    config.validate().unwrap();
+    let mut scoped = event("second-event", NOW);
+    scoped.organizer.email = second.clone();
+    let fake = Fake::new(vec![scoped]);
+    discover(&fake, &second, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    // The primary calendar's progress/ledger must remain untouched by the second calendar.
+    assert!(
+        ledger.report(&config.calendar_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    claim_candidates(&fake, &second, &config, &ledger, || Ok(NOW))
+        .await
+        .unwrap();
+    let recorded: String = ledger
+        .gate
+        .connection()
+        .query_row(
+            "SELECT phase FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
+            params![second, "second-event"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, "CLAIMED");
+    // An event from one calendar is rejected if discovered on the other calendar.
+    let mut wrong = event("wrong-calendar", NOW + 1_000);
+    wrong.organizer.email = second;
+    assert!(
+        matches!(validate(&config, &config.calendar_id, &wrong), Err(reason) if reason == "event_source_not_allowed")
+    );
 }
 
 fn event(id: &str, start: i64) -> Event {
@@ -267,6 +325,7 @@ fn fixture() -> (tempfile::TempDir, Config, Ledger) {
         backup: None,
         execution_mode: "trusted-account".into(),
         calendar_id: "tasks@example.com".into(),
+        additional_calendar_ids: vec![],
         claimant: "test-machine".into(),
         state_directory: root.path().join("state"),
         allowed_writers: vec!["owner@example.com".into()],
@@ -325,7 +384,7 @@ impl Fake {
 }
 
 impl Calendar for Fake {
-    async fn access(&self) -> Result<Vec<AccessRule>> {
+    async fn access(&self, _calendar: &str) -> Result<Vec<AccessRule>> {
         Ok(vec![AccessRule {
             role: "owner".into(),
             scope: AccessScope {
@@ -342,7 +401,13 @@ impl Calendar for Fake {
         }])
     }
 
-    async fn list(&self, lower: i64, upper: i64, page: Option<&str>) -> Result<Page> {
+    async fn list(
+        &self,
+        _calendar: &str,
+        lower: i64,
+        upper: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
         self.queries
             .borrow_mut()
             .push((lower, upper, page.map(str::to_owned)));
@@ -359,7 +424,7 @@ impl Calendar for Fake {
         })
     }
 
-    async fn get(&self, id: &str) -> Result<Event> {
+    async fn get(&self, _calendar: &str, id: &str) -> Result<Event> {
         if self.fail_get.get() {
             return Err("synthetic_unknown_read".into());
         }
@@ -373,6 +438,7 @@ impl Calendar for Fake {
 
     async fn claim(
         &self,
+        _calendar: &str,
         event: &Event,
         properties: BTreeMap<String, String>,
         description: &str,
@@ -416,9 +482,11 @@ async fn post_claim_user_or_config_changes_never_clear_review_or_repatch() {
     for mode in [5, 6] {
         let (_root, mut config, ledger) = fixture();
         let fake = Fake::new(vec![event("original", NOW)]);
-        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .unwrap();
         fake.mode.set(mode);
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
             .await
             .unwrap();
         assert_eq!(phase(&ledger, &config, "original"), "NEEDS_REVIEW");
@@ -432,7 +500,7 @@ async fn post_claim_user_or_config_changes_never_clear_review_or_repatch() {
         }
         drop(ledger);
         let ledger = Ledger::open(&config).unwrap();
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW + 1))
             .await
             .unwrap();
         assert_eq!(phase(&ledger, &config, "original"), "NEEDS_REVIEW");
@@ -462,13 +530,19 @@ async fn pagination_restart_boundaries_overlap_and_long_event_filter() {
         event("old_long", NOW - LATE_MS - 1),
     ]);
     fake.fail_page.set(true);
-    assert!(discover(&fake, &config, &ledger, NOW).await.is_err());
+    assert!(
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .is_err()
+    );
     assert_eq!(ledger.progress(&config.calendar_id).unwrap(), None);
     drop(ledger);
     let ledger = Ledger::open(&config).unwrap();
     fake.fail_page.set(false);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(
@@ -491,8 +565,10 @@ async fn pagination_restart_boundaries_overlap_and_long_event_filter() {
         fake.queries.borrow()[0],
         (NOW - LATE_MS - 1000, NOW + 1000, None)
     );
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(fake.patches.get(), 2);
@@ -502,7 +578,9 @@ async fn pagination_restart_boundaries_overlap_and_long_event_filter() {
 async fn waking_preserves_unscanned_history_and_discovers_late_created_events() {
     let (_root, config, ledger) = fixture();
     let fake = Fake::new(vec![]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     let after_sleep = NOW + 45 * 60 * 1000;
     let events = vec![
         event("during_sleep", NOW + 1000),
@@ -510,13 +588,15 @@ async fn waking_preserves_unscanned_history_and_discovers_late_created_events() 
     ];
     *fake.events.borrow_mut() = events.clone();
     *fake.listed.borrow_mut() = events;
-    discover(&fake, &config, &ledger, after_sleep)
+    discover(&fake, &config.calendar_id, &config, &ledger, after_sleep)
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "during_sleep"), "MISSED");
-    claim_candidates(&fake, &config, &ledger, || Ok(after_sleep))
-        .await
-        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || {
+        Ok(after_sleep)
+    })
+    .await
+    .unwrap();
     assert_eq!(phase(&ledger, &config, "late_created"), "CLAIMED");
     assert_eq!(fake.queries.borrow()[1].0, NOW - 1000);
 }
@@ -525,7 +605,9 @@ async fn waking_preserves_unscanned_history_and_discovers_late_created_events() 
 async fn multiday_backlog_segments_and_recurring_instance_ids_remain_independent() {
     let (_root, config, ledger) = fixture();
     let fake = Fake::new(vec![]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     fake.queries.borrow_mut().clear();
     let later = NOW + 3 * SEGMENT_MS;
     let mut cancelled = event("series_cancelled_instance", later);
@@ -537,7 +619,9 @@ async fn multiday_backlog_segments_and_recurring_instance_ids_remain_independent
     ];
     *fake.events.borrow_mut() = events.clone();
     *fake.listed.borrow_mut() = events;
-    discover(&fake, &config, &ledger, later).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, later)
+        .await
+        .unwrap();
     let bounds: Vec<_> = fake
         .queries
         .borrow()
@@ -553,7 +637,7 @@ async fn multiday_backlog_segments_and_recurring_instance_ids_remain_independent
             (NOW + 2 * SEGMENT_MS - 1000, later + 1000),
         ]
     );
-    claim_candidates(&fake, &config, &ledger, || Ok(later))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(later))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "series_old_instance"), "MISSED");
@@ -575,7 +659,9 @@ async fn blank_cancelled_series_tombstones_are_ignored() {
     let mut real = event("series_real_cancel", NOW);
     real.status = "cancelled".into();
     let fake = Fake::new(vec![ghost, real]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     let report = ledger.report(&config.calendar_id).unwrap();
     let events = report["events"].as_array().unwrap();
     assert!(!events.iter().any(|row| row["event_id"] == "series_ghost"));
@@ -587,9 +673,11 @@ async fn lost_claim_response_is_verified_but_ambiguous_intent_is_never_repatched
     for mode in [3, 4] {
         let (_root, config, ledger) = fixture();
         let fake = Fake::new(vec![event("original", NOW)]);
-        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .unwrap();
         fake.mode.set(mode);
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
             .await
             .unwrap();
         assert_eq!(
@@ -600,8 +688,10 @@ async fn lost_claim_response_is_verified_but_ambiguous_intent_is_never_repatched
         let ledger = Ledger::open(&config).unwrap();
         fake.fail_get.set(false);
         fake.mode.set(0);
-        discover(&fake, &config, &ledger, NOW + 1).await.unwrap();
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW + 1)
+            .await
+            .unwrap();
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW + 1))
             .await
             .unwrap();
         assert_eq!(fake.patches.get(), 1);
@@ -613,9 +703,11 @@ async fn etag_conflict_and_unwritable_calendar_never_claim_and_user_edits_are_re
     for mode in [1, 2] {
         let (_root, config, ledger) = fixture();
         let fake = Fake::new(vec![event("original", NOW)]);
-        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .unwrap();
         fake.mode.set(mode);
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
             .await
             .unwrap();
         assert_eq!(phase(&ledger, &config, "original"), "CANDIDATE");
@@ -626,7 +718,7 @@ async fn etag_conflict_and_unwritable_calendar_never_claim_and_user_edits_are_re
             .private
             .insert("user.key".into(), "preserved".into());
         fake.mode.set(0);
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW + 1))
             .await
             .unwrap();
         assert_eq!(phase(&ledger, &config, "original"), "CLAIMED");
@@ -653,7 +745,9 @@ async fn reread_blocks_reschedule_cancellation_queue_expiry_and_foreign_claim() 
         event("expiry", NOW - LATE_MS),
         event("foreign", NOW),
     ]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     {
         let mut events = fake.events.borrow_mut();
         events[0].start = event("unused", NOW + 60_000).start;
@@ -663,7 +757,7 @@ async fn reread_blocks_reschedule_cancellation_queue_expiry_and_foreign_claim() 
             .private
             .insert("autocal.run_id".into(), "foreign".into());
     }
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW + 1))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW + 1))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "reschedule"), "CANDIDATE");
@@ -677,7 +771,9 @@ async fn reread_blocks_reschedule_cancellation_queue_expiry_and_foreign_claim() 
 async fn missed_event_is_revived_only_when_its_start_changes() {
     let (_root, config, ledger) = fixture();
     let fake = Fake::new(vec![event("retry", NOW)]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     ledger
         .gate
         .connection()
@@ -691,7 +787,9 @@ async fn missed_event_is_revived_only_when_its_start_changes() {
     // Editing only the instruction must not resurrect a missed run.
     fake.events.borrow_mut()[0].description = "Edited instruction".into();
     *fake.listed.borrow_mut() = fake.events.borrow().clone();
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     assert_eq!(phase(&ledger, &config, "retry"), "MISSED");
     let prior_run: String = ledger
         .gate
@@ -707,7 +805,9 @@ async fn missed_event_is_revived_only_when_its_start_changes() {
     // Moving the same event to a new start re-arms it under a fresh run.
     fake.events.borrow_mut()[0].start = event("unused", NOW - 60_000).start;
     *fake.listed.borrow_mut() = fake.events.borrow().clone();
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     assert_eq!(phase(&ledger, &config, "retry"), "CANDIDATE");
     let cleared: Option<String> = ledger
         .gate
@@ -720,7 +820,7 @@ async fn missed_event_is_revived_only_when_its_start_changes() {
         .unwrap();
     assert_eq!(cleared, None);
 
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "retry"), "CLAIMED");
@@ -730,7 +830,9 @@ async fn missed_event_is_revived_only_when_its_start_changes() {
 async fn moved_event_with_own_terminal_markers_is_rearmed_and_cleaned() {
     let (_root, config, ledger) = fixture();
     let fake = Fake::new(vec![event("moved", NOW - 60_000)]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     ledger
         .gate
         .connection()
@@ -752,9 +854,11 @@ async fn moved_event_with_own_terminal_markers_is_rearmed_and_cleaned() {
         private.insert("user.key".into(), "preserved".into());
     }
     *fake.listed.borrow_mut() = fake.events.borrow().clone();
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     assert_eq!(phase(&ledger, &config, "moved"), "CANDIDATE");
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "moved"), "CLAIMED");
@@ -780,7 +884,9 @@ async fn moved_event_with_own_terminal_markers_is_rearmed_and_cleaned() {
 async fn moved_event_with_foreign_markers_stays_blocked() {
     let (_root, config, ledger) = fixture();
     let fake = Fake::new(vec![event("foreign-moved", NOW - 60_000)]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     {
         let mut events = fake.events.borrow_mut();
         let moved = &mut events[0];
@@ -799,8 +905,10 @@ async fn moved_event_with_foreign_markers_stays_blocked() {
             .insert("autocal.state".into(), "CLAIMED".into());
     }
     *fake.listed.borrow_mut() = fake.events.borrow().clone();
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "foreign-moved"), "BLOCKED");
@@ -822,7 +930,9 @@ async fn moved_event_rearms_from_any_terminal_phase() {
     ] {
         let (_root, config, ledger) = fixture();
         let fake = Fake::new(vec![event("terminal-moved", NOW - 60_000)]);
-        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .unwrap();
         ledger
             .gate
             .connection()
@@ -834,7 +944,9 @@ async fn moved_event_rearms_from_any_terminal_phase() {
             .unwrap();
         fake.events.borrow_mut()[0].start = event("unused", NOW).start;
         *fake.listed.borrow_mut() = fake.events.borrow().clone();
-        discover(&fake, &config, &ledger, NOW).await.unwrap();
+        discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+            .await
+            .unwrap();
         assert_eq!(
             phase(&ledger, &config, "terminal-moved"),
             "CANDIDATE",
@@ -859,10 +971,12 @@ async fn source_acl_and_invalid_inputs_fail_closed_with_visible_records() {
     };
     events[3].summary = "[/outside] task".into();
     let fake = Fake::new(events);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     fake.unapproved_writer.set(true);
     assert!(
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
             .await
             .is_err()
     );
@@ -878,7 +992,9 @@ async fn durable_intent_write_failure_prevents_network_mutation_and_live_state_i
     ledger.bind_transport("synthetic-local").unwrap();
     assert!(ledger.bind_transport("google-calendar-v3").is_err());
     let fake = Fake::new(vec![event("original", NOW)]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     ledger
         .gate
         .connection()
@@ -888,7 +1004,7 @@ async fn durable_intent_write_failure_prevents_network_mutation_and_live_state_i
         )
         .unwrap();
     assert!(
-        claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+        claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
             .await
             .is_err()
     );
@@ -902,8 +1018,10 @@ async fn new_occurrence_reclaims_inherited_terminal_markers_from_another_event()
     crate::outbox::initialize(&ledger.gate).unwrap();
     let old = event("old-occurrence", NOW - 60_000);
     let fake = Fake::new(vec![old]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "old-occurrence"), "CLAIMED");
@@ -937,9 +1055,11 @@ async fn new_occurrence_reclaims_inherited_terminal_markers_from_another_event()
     }
     fake.events.borrow_mut().push(next.clone());
     fake.listed.borrow_mut().push(next);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
     assert_eq!(phase(&ledger, &config, "new-occurrence"), "CANDIDATE");
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "new-occurrence"), "CLAIMED");
@@ -973,8 +1093,10 @@ async fn new_occurrence_keeps_inherited_live_markers_blocked() {
     crate::outbox::initialize(&ledger.gate).unwrap();
     let old = event("live-source", NOW - 60_000);
     let fake = Fake::new(vec![old]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     let old_run: String = ledger
@@ -996,8 +1118,10 @@ async fn new_occurrence_keeps_inherited_live_markers_blocked() {
     }
     fake.events.borrow_mut().push(next.clone());
     fake.listed.borrow_mut().push(next);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "copied-live"), "BLOCKED");
@@ -1009,8 +1133,10 @@ async fn same_event_terminal_markers_stay_blocked_without_reschedule() {
     let (_root, config, ledger) = fixture();
     crate::outbox::initialize(&ledger.gate).unwrap();
     let fake = Fake::new(vec![event("same-terminal", NOW)]);
-    discover(&fake, &config, &ledger, NOW).await.unwrap();
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    discover(&fake, &config.calendar_id, &config, &ledger, NOW)
+        .await
+        .unwrap();
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     let run: String = ledger
@@ -1046,7 +1172,7 @@ async fn same_event_terminal_markers_stay_blocked_without_reschedule() {
         private.insert("autocal.result_run".into(), run);
         private.insert("autocal.state".into(), "UNVERIFIED".into());
     }
-    claim_candidates(&fake, &config, &ledger, || Ok(NOW))
+    claim_candidates(&fake, &config.calendar_id, &config, &ledger, || Ok(NOW))
         .await
         .unwrap();
     assert_eq!(phase(&ledger, &config, "same-terminal"), "BLOCKED");

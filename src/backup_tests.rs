@@ -14,6 +14,7 @@ fn test_config(root: &Path) -> Config {
     Config {
         execution_mode: "trusted-account".into(),
         calendar_id: "tasks@example.com".into(),
+        additional_calendar_ids: vec![],
         claimant: "test".into(),
         state_directory: root.to_path_buf(),
         allowed_writers: vec!["owner@example.com".into()],
@@ -78,7 +79,7 @@ impl Fake {
 }
 
 impl Calendar for Fake {
-    async fn access(&self) -> Result<Vec<AccessRule>> {
+    async fn access(&self, _calendar: &str) -> Result<Vec<AccessRule>> {
         Ok(vec![AccessRule {
             role: "owner".into(),
             scope: AccessScope {
@@ -88,7 +89,13 @@ impl Calendar for Fake {
         }])
     }
 
-    async fn list(&self, lower: i64, upper: i64, page: Option<&str>) -> Result<Page> {
+    async fn list(
+        &self,
+        _calendar: &str,
+        lower: i64,
+        upper: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
         let mut events: Vec<Event> = self
             .events
             .borrow()
@@ -119,7 +126,7 @@ impl Calendar for Fake {
         })
     }
 
-    async fn list_upcoming(&self, lower: i64, page: Option<&str>) -> Result<Page> {
+    async fn list_upcoming(&self, _calendar: &str, lower: i64, page: Option<&str>) -> Result<Page> {
         let index: usize = page.map(|value| value.parse().unwrap()).unwrap_or(0);
         if self.fail_page.get() == Some(index) {
             return Err("synthetic_backup_page_failure".into());
@@ -150,7 +157,7 @@ impl Calendar for Fake {
         })
     }
 
-    async fn get(&self, id: &str) -> Result<Event> {
+    async fn get(&self, _calendar: &str, id: &str) -> Result<Event> {
         self.events
             .borrow()
             .iter()
@@ -159,7 +166,7 @@ impl Calendar for Fake {
             .ok_or_else(|| "calendar_http_404".into())
     }
 
-    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
+    async fn lookup(&self, _calendar: &str, id: &str) -> Result<Option<Event>> {
         self.lookups.set(self.lookups.get() + 1);
         Ok(self
             .events
@@ -171,6 +178,7 @@ impl Calendar for Fake {
 
     async fn claim(
         &self,
+        _calendar: &str,
         _event: &Event,
         _properties: BTreeMap<String, String>,
         _description: &str,
@@ -181,6 +189,7 @@ impl Calendar for Fake {
 
     async fn result(
         &self,
+        _calendar: &str,
         _event: &Event,
         _description: &str,
         _properties: BTreeMap<String, String>,
@@ -190,7 +199,11 @@ impl Calendar for Fake {
         Err(PatchError::Rejected(500))
     }
 
-    async fn insert(&self, event: &Value) -> std::result::Result<Event, PatchError> {
+    async fn insert(
+        &self,
+        _calendar: &str,
+        event: &Value,
+    ) -> std::result::Result<Event, PatchError> {
         self.inserts.set(self.inserts.get() + 1);
         match self.insert_mode.get() {
             2 => return Err(PatchError::Unknown),
@@ -247,7 +260,9 @@ async fn backup_sync_is_read_only_paginated_atomic_and_versioned() {
     ]);
     fake.page_size.set(1);
 
-    let first = sync(&fake, &config, NOW).await.unwrap();
+    let first = sync(&fake, &config, &config.calendar_id, NOW)
+        .await
+        .unwrap();
     assert_eq!(first.event_count, 2);
     assert_eq!(fake.writes(), 0, "backup sync must never write Calendar");
     let latest = load_snapshot(&config.backup_directory().join("latest.json"), None).unwrap();
@@ -264,7 +279,11 @@ async fn backup_sync_is_read_only_paginated_atomic_and_versioned() {
 
     // A failed page must leave the last complete snapshot untouched.
     fake.fail_page.set(Some(1));
-    assert!(sync(&fake, &config, NOW + 1_000).await.is_err());
+    assert!(
+        sync(&fake, &config, &config.calendar_id, NOW + 1_000)
+            .await
+            .is_err()
+    );
     fake.fail_page.set(None);
     let after_failure =
         load_snapshot(&config.backup_directory().join("latest.json"), None).unwrap();
@@ -273,7 +292,9 @@ async fn backup_sync_is_read_only_paginated_atomic_and_versioned() {
 
     // Later sync reflects a deletion and keeps the old immutable snapshot.
     fake.events.borrow_mut().retain(|event| event.id != "b");
-    let second = sync(&fake, &config, NOW + 2_000).await.unwrap();
+    let second = sync(&fake, &config, &config.calendar_id, NOW + 2_000)
+        .await
+        .unwrap();
     assert_eq!(second.event_count, 1);
     assert!(first_snapshot.exists());
     let current = load_snapshot(&config.backup_directory().join("latest.json"), None).unwrap();
@@ -283,7 +304,9 @@ async fn backup_sync_is_read_only_paginated_atomic_and_versioned() {
     // non-empty snapshot is kept, so a data-loss event cannot erase the only
     // good backup.
     fake.events.borrow_mut().clear();
-    let empty = sync(&fake, &config, NOW + 3_000).await.unwrap();
+    let empty = sync(&fake, &config, &config.calendar_id, NOW + 3_000)
+        .await
+        .unwrap();
     assert_eq!(empty.event_count, 0);
     assert!(empty.anomaly.is_some());
     let all = load_all_snapshots(&config.backup_directory(), None).unwrap();
@@ -312,7 +335,9 @@ async fn restore_never_overwrites_calendar_and_reconciles_missing_only() {
     let mut cancelled = make_event("cancelled", NOW + 10_000_000, "Cancelled on purpose");
     let fake = Fake::new(vec![kept.clone(), removed.clone(), cancelled.clone()]);
     let snapshot = {
-        let _ = sync(&fake, &config, NOW).await.unwrap();
+        let _ = sync(&fake, &config, &config.calendar_id, NOW)
+            .await
+            .unwrap();
         load_snapshot(
             &config.backup_directory().join("latest.json"),
             Some(&config.calendar_id),
@@ -338,6 +363,7 @@ async fn restore_never_overwrites_calendar_and_reconciles_missing_only() {
     let plan = plan_restore(
         &fake,
         &config,
+        &config.calendar_id,
         &config.backup_directory().join("latest.json"),
         &snapshot,
         now,
@@ -413,6 +439,7 @@ async fn restore_never_overwrites_calendar_and_reconciles_missing_only() {
     let replay = plan_restore(
         &fake,
         &config,
+        &config.calendar_id,
         &config.backup_directory().join("latest.json"),
         &snapshot,
         now + 1_000,
@@ -438,7 +465,9 @@ async fn total_loss_restore_recreates_future_events_and_handles_unknown_reply() 
         make_event("first", NOW + 10_000, "First future"),
         make_event("second", NOW + 20_000, "Second future"),
     ]);
-    let _ = sync(&fake, &config, NOW).await.unwrap();
+    let _ = sync(&fake, &config, &config.calendar_id, NOW)
+        .await
+        .unwrap();
     let snapshot = load_snapshot(
         &config.backup_directory().join("latest.json"),
         Some(&config.calendar_id),
@@ -449,6 +478,7 @@ async fn total_loss_restore_recreates_future_events_and_handles_unknown_reply() 
     let plan = plan_restore(
         &fake,
         &config,
+        &config.calendar_id,
         &config.backup_directory().join("latest.json"),
         &snapshot,
         NOW + 5_000,
@@ -500,7 +530,9 @@ async fn unknown_reply_without_creation_stops_and_next_run_reuses_same_id() {
     let root = tempfile::tempdir().unwrap();
     let config = test_config(root.path());
     let fake = Fake::new(vec![make_event("only", NOW + 10_000, "Only event")]);
-    let _ = sync(&fake, &config, NOW).await.unwrap();
+    let _ = sync(&fake, &config, &config.calendar_id, NOW)
+        .await
+        .unwrap();
     let snapshot = load_snapshot(
         &config.backup_directory().join("latest.json"),
         Some(&config.calendar_id),
@@ -508,9 +540,16 @@ async fn unknown_reply_without_creation_stops_and_next_run_reuses_same_id() {
     .unwrap();
     fake.events.borrow_mut().clear();
     let path = config.backup_directory().join("latest.json");
-    let plan = plan_restore(&fake, &config, &path, &snapshot, NOW + 1_000)
-        .await
-        .unwrap();
+    let plan = plan_restore(
+        &fake,
+        &config,
+        &config.calendar_id,
+        &path,
+        &snapshot,
+        NOW + 1_000,
+    )
+    .await
+    .unwrap();
     let derived_id = plan.missing[0].derived_id.clone();
     fake.insert_mode.set(2);
     let result = apply_restore(&fake, &config, &snapshot, &plan, &options(), false, None)
@@ -525,9 +564,16 @@ async fn unknown_reply_without_creation_stops_and_next_run_reuses_same_id() {
     assert!(fake.events.borrow().is_empty());
 
     fake.insert_mode.set(0);
-    let retry_plan = plan_restore(&fake, &config, &path, &snapshot, NOW + 2_000)
-        .await
-        .unwrap();
+    let retry_plan = plan_restore(
+        &fake,
+        &config,
+        &config.calendar_id,
+        &path,
+        &snapshot,
+        NOW + 2_000,
+    )
+    .await
+    .unwrap();
     assert_eq!(retry_plan.missing.len(), 1);
     assert_eq!(retry_plan.missing[0].derived_id, derived_id);
     let retry = apply_restore(
@@ -598,4 +644,21 @@ fn all_day_and_timezone_event_times_parse_without_confusing_dates() {
         })),
         parse_event_time_ms(&json!({"dateTime": "2027-01-15T00:00:00Z"}))
     );
+}
+
+#[tokio::test]
+async fn additional_calendar_backup_uses_isolated_directory_and_snapshot_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = test_config(root.path());
+    let second = "second@example.com".to_owned();
+    config.additional_calendar_ids = vec![second.clone()];
+    let fake = Fake::new(vec![make_event("a", NOW + 3_600_000, "Future A")]);
+    let summary = sync(&fake, &config, &second, NOW).await.unwrap();
+    assert_eq!(
+        summary.snapshot_path.parent().unwrap(),
+        config.backup_directory().join("calendars").join(&second)
+    );
+    let snapshot = load_snapshot(&summary.snapshot_path, Some(&second)).unwrap();
+    assert_eq!(snapshot.calendar_id, second);
+    assert!(!config.backup_directory().join("latest.json").exists());
 }

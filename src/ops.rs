@@ -212,11 +212,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         [runs,show,id] if runs=="runs" && show=="show"=>{
             let record=ledger.gate.connection().query_row(
-                "SELECT e.event_id,e.phase,e.reason,e.snapshot,s.session,s.evidence,s.result FROM event_instances e
+                "SELECT e.event_id,e.phase,e.reason,e.snapshot,s.session,s.evidence,s.result,e.calendar_id FROM event_instances e
                  LEFT JOIN scheduled_runs s ON s.run_id=e.run_id WHERE e.run_id=?1",[id],|r|Ok(json!({
                     "event_id":r.get::<_,String>(0)?,"phase":r.get::<_,String>(1)?,"reason":r.get::<_,String>(2)?,
                     "snapshot":r.get::<_,Option<String>>(3)?,"session_id":r.get::<_,Option<String>>(4)?,
-                    "evidence":r.get::<_,Option<String>>(5)?,"result":r.get::<_,Option<String>>(6)?
+                    "evidence":r.get::<_,Option<String>>(5)?,"result":r.get::<_,Option<String>>(6)?,
+                    "calendar_id":r.get::<_,String>(7)?
                  }))).optional().map_err(|_|"run_query_failed")?.ok_or("run_not_found")?;
             let mut record=record;
             // Deliberately omit user instructions and executor/password configuration from CLI summaries.
@@ -227,7 +228,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             record["run_id"]=json!(id);
             record["rerun_of"]=json!(ledger.gate.connection().query_row(
                 "SELECT old_run FROM rerun_links WHERE calendar_id=?1 AND event_id=?2",
-                params![config.calendar_id,record["event_id"].as_str()],|r|r.get::<_,String>(0))
+                params![record["calendar_id"].as_str(),record["event_id"].as_str()],|r|r.get::<_,String>(0))
                 .optional().map_err(|_|"rerun_link_query_failed")?);
             for key in ["evidence","result"] {
                 record[key]=serde_json::from_str(record[key].as_str().unwrap_or("null")).map_err(|_|"run_evidence_invalid")?;
@@ -299,8 +300,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             accepted["reviewed_at_ms"]=json!(time()?);
             let now=time()?;
             let tx=ledger.gate.connection().unchecked_transaction().map_err(|_|"accept_transaction_failed")?;
-            let (event_id,event_json):(String,String)=tx.query_row(
-                "SELECT event_id,event_json FROM event_instances WHERE run_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))
+            let (calendar_id,event_id,event_json):(String,String,String)=tx.query_row(
+                "SELECT calendar_id,event_id,event_json FROM event_instances WHERE run_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
                 .map_err(|_|"accept_event_query_failed")?;
             accepted["task"]=json!(crate::outbox::task_name(&event_json));
             tx.execute("UPDATE scheduled_runs SET result=?2,updated_ms=?3 WHERE run_id=?1",
@@ -317,7 +318,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 [id],|r|r.get(0)).map_err(|_|"accept_calendar_query_failed")?;
             let text=crate::outbox::summary(&accepted);
             tx.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,attempts,next_ms,payload) VALUES(?1,'calendar',?2,'PENDING',0,0,?3)",
-                params![id,calendar_part,json!({"event":event_id,"result":accepted.clone(),"summary":text.clone()}).to_string()])
+                params![id,calendar_part,json!({"calendar":calendar_id,"event":event_id,"result":accepted.clone(),"summary":text.clone()}).to_string()])
                 .map_err(|_|"accept_calendar_delivery_failed")?;
             tx.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,attempts,next_ms,payload) VALUES(?1,'telegram',?2,'PENDING',0,0,?3)",
                 params![id,next_part,json!({"method":"sendMessage","text":text}).to_string()]).map_err(|_|"accept_delivery_failed")?;
@@ -334,20 +335,24 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let original:String=ledger.gate.connection().query_row("SELECT event_id FROM event_instances WHERE run_id=?1",[id],|r|r.get(0)).map_err(|_|"original_run_not_found")?;
             if original==event_id {return Err("rerun_requires_a_new_event_instance".into());}
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"rerun_runtime_failed")?;
-            let event=runtime.block_on(async{
+            let (calendar_id,event)=runtime.block_on(async{
                 let source=crate::scheduler::Source::connect(&config,None).await?;
-                crate::discovery::access_allowed(&config,&source.access().await?)?;
-                source.get(event_id).await
+                for calendar_id in config.calendar_ids() {
+                    let Ok(event)=source.get(&calendar_id,event_id).await else {continue;};
+                    crate::discovery::access_allowed(&config,&calendar_id,&source.access(&calendar_id).await?)?;
+                    return Ok::<_,String>((calendar_id,event));
+                }
+                Err("rerun_event_not_found_in_configured_calendars".into())
             })?;
-            let (instruction,_)=crate::discovery::validate(&config,&event)?;
+            let (instruction,_)=crate::discovery::validate(&config,&calendar_id,&event)?;
             let age=time()?.saturating_sub(instruction.start_ms);
             if age>1_800_000 || event.extended_properties.private.keys().any(|k|k.starts_with("autocal.")) {
                 return Err("rerun_event_expired_or_already_claimed".into());
             }
             let tx=ledger.gate.connection().unchecked_transaction().map_err(|_|"rerun_transaction_failed")?;
             tx.execute("INSERT INTO rerun_links(old_run,calendar_id,event_id) VALUES(?1,?2,?3) ON CONFLICT(calendar_id,event_id) DO NOTHING",
-                params![id,config.calendar_id,event_id]).map_err(|_|"rerun_link_failed")?;
-            let linked:String=tx.query_row("SELECT old_run FROM rerun_links WHERE calendar_id=?1 AND event_id=?2",params![config.calendar_id,event_id],|r|r.get(0)).map_err(|_|"rerun_link_failed")?;
+                params![id,calendar_id,event_id]).map_err(|_|"rerun_link_failed")?;
+            let linked:String=tx.query_row("SELECT old_run FROM rerun_links WHERE calendar_id=?1 AND event_id=?2",params![calendar_id,event_id],|r|r.get(0)).map_err(|_|"rerun_link_failed")?;
             if linked!=*id {return Err("new_event_already_linked_to_another_run".into());}
             tx.execute("INSERT INTO operation_audit(run_id,operator,action,reason,evidence,at_ms) VALUES(?1,?2,'rerun','new_event_link',?3,?4)",
                 params![id,operator,event_id,time()?]).map_err(|_|"rerun_audit_failed")?;
@@ -413,7 +418,7 @@ fn doctor(config: &Config) -> Result<()> {
     println!(
         "{}",
         json!({"autocal_version":env!("CARGO_PKG_VERSION"),"architecture":std::env::consts::ARCH,
-        "execution_mode":config.execution_mode,"configuration_valid":true,"projects":projects,
+        "execution_mode":config.execution_mode,"configuration_valid":true,"calendar_ids":config.calendar_ids(),"projects":projects,
         "oauth":config.oauth.as_ref().map(|o|o.status().unwrap_or(json!({"configured":false}))),
         "live_release_gates":"see_deployment_receipt_Apple_Silicon_sleep_and_applicable_live_acceptance",
         "production_services_modified":false,"free_bytes":free_bytes,"disk_admission_ready":free_bytes>=MIN_FREE_BYTES,

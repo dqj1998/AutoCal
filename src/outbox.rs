@@ -181,17 +181,18 @@ pub(crate) fn finish(
         .connection()
         .unchecked_transaction()
         .map_err(|_| "result_transaction_failed")?;
-    let (event, snapshot, event_json): (String, Option<String>, String) = transaction
-        .query_row(
-            "SELECT event_id,snapshot,event_json FROM event_instances WHERE run_id=?1",
-            [run],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|_| "result_event_missing")?;
+    let (calendar_id, event, snapshot, event_json): (String, String, Option<String>, String) =
+        transaction
+            .query_row(
+                "SELECT calendar_id,event_id,snapshot,event_json FROM event_instances WHERE run_id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| "result_event_missing")?;
     let rerun: Option<String> = transaction
         .query_row(
             "SELECT old_run FROM rerun_links WHERE calendar_id=?1 AND event_id=?2",
-            params![config.calendar_id, event],
+            params![calendar_id, event],
             |row| row.get(0),
         )
         .optional()
@@ -254,7 +255,7 @@ pub(crate) fn finish(
         })
         .unwrap_or(now);
     transaction.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES (?1,'calendar',0,?2,?3)",
-        params![run,calendar_phase,json!({"event":event,"result":result,"summary":summary(result),"completed_ms":completed_ms}).to_string()])
+        params![run,calendar_phase,json!({"calendar":calendar_id,"event":event,"result":result,"summary":summary(result),"completed_ms":completed_ms}).to_string()])
         .map_err(|_| "calendar_outbox_failed")?;
     let telegram_phase = if config
         .service
@@ -371,6 +372,7 @@ pub(crate) fn merge_description(description: &str, report: &str) -> Result<Strin
 
 struct ProgressRow {
     run: String,
+    calendar: String,
     event: String,
     event_json: String,
     snapshot: String,
@@ -394,7 +396,7 @@ pub(crate) async fn progress(
     let rows = gate
         .connection()
         .prepare(
-            "SELECT e.run_id,e.event_id,e.event_json,e.snapshot,e.phase,e.reason,s.created_ms
+            "SELECT e.run_id,e.calendar_id,e.event_id,e.event_json,e.snapshot,e.phase,e.reason,s.created_ms
              FROM event_instances e LEFT JOIN scheduled_runs s ON s.run_id=e.run_id
              WHERE e.run_id IS NOT NULL AND e.snapshot IS NOT NULL AND s.result IS NULL
                AND e.phase IN ('CLAIMED','PREPARING','DISPATCHING','EXECUTING','VERIFYING','STOPPING')
@@ -404,12 +406,13 @@ pub(crate) async fn progress(
         .query_map([], |row| {
             Ok(ProgressRow {
                 run: row.get(0)?,
-                event: row.get(1)?,
-                event_json: row.get(2)?,
-                snapshot: row.get(3)?,
-                phase: row.get(4)?,
-                reason: row.get(5)?,
-                created_ms: row.get(6)?,
+                calendar: row.get(1)?,
+                event: row.get(2)?,
+                event_json: row.get(3)?,
+                snapshot: row.get(4)?,
+                phase: row.get(5)?,
+                reason: row.get(6)?,
+                created_ms: row.get(7)?,
             })
         })
         .map_err(|_| "progress_query_failed")?
@@ -449,7 +452,7 @@ pub(crate) async fn progress(
                 .unwrap_or(now),
         );
         let report = progress_report(&row.phase, &task, &row.run, project, elapsed, now);
-        let Ok(event) = calendar.get(&row.event).await else {
+        let Ok(event) = calendar.get(&row.calendar, &row.event).await else {
             continue;
         };
         let props = &event.extended_properties.private;
@@ -467,7 +470,7 @@ pub(crate) async fn progress(
         properties.insert("autocal.progress".into(), row.phase.clone());
         properties.insert("autocal.progress_ms".into(), now.to_string());
         let _ = calendar
-            .result(&event, &description, properties, None)
+            .result(&row.calendar, &event, &description, properties, None)
             .await;
         gate.connection()
             .execute(
@@ -801,7 +804,20 @@ async fn calendar_delivery(
     let id = item.payload["event"]
         .as_str()
         .ok_or("calendar_outbox_event_missing")?;
-    let event = match calendar.get(id).await {
+    let calendar_id: String = match item.payload["calendar"].as_str() {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => gate
+            .connection()
+            .query_row(
+                "SELECT calendar_id FROM event_instances WHERE run_id=?1",
+                [&item.run],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "calendar_outbox_event_calendar_failed")?
+            .unwrap_or_else(|| config.calendar_id.clone()),
+    };
+    let event = match calendar.get(&calendar_id, id).await {
         Ok(event) => event,
         Err(_) => {
             if item.phase == "UNKNOWN" {
@@ -887,7 +903,10 @@ async fn calendar_delivery(
     properties.remove("autocal.progress_ms");
     gate.connection().execute("UPDATE delivery_outbox SET phase='SENDING',attempts=attempts+1 WHERE run_id=?1 AND channel='calendar' AND part=?2",
         params![item.run,item.part]).map_err(|_|"calendar_delivery_intent_failed")?;
-    match calendar.result(&event, &description, properties, end).await {
+    match calendar
+        .result(&calendar_id, &event, &description, properties, end)
+        .await
+    {
         Ok(()) | Err(PatchError::Unknown) => update(
             gate,
             item,
@@ -920,17 +939,24 @@ mod tests {
         conflict: Cell<bool>,
     }
     impl Calendar for FaultCalendar {
-        async fn access(&self) -> Result<Vec<crate::calendar::AccessRule>> {
+        async fn access(&self, _calendar: &str) -> Result<Vec<crate::calendar::AccessRule>> {
             Err("unused".into())
         }
-        async fn list(&self, _: i64, _: i64, _: Option<&str>) -> Result<crate::calendar::Page> {
+        async fn list(
+            &self,
+            _calendar: &str,
+            _: i64,
+            _: i64,
+            _: Option<&str>,
+        ) -> Result<crate::calendar::Page> {
             Err("unused".into())
         }
-        async fn get(&self, _: &str) -> Result<crate::calendar::Event> {
+        async fn get(&self, _calendar: &str, _: &str) -> Result<crate::calendar::Event> {
             Ok(self.event.borrow().clone())
         }
         async fn claim(
             &self,
+            _calendar: &str,
             _: &crate::calendar::Event,
             _: std::collections::BTreeMap<String, String>,
             _: &str,
@@ -939,6 +965,7 @@ mod tests {
         }
         async fn result(
             &self,
+            _calendar: &str,
             event: &crate::calendar::Event,
             description: &str,
             properties: std::collections::BTreeMap<String, String>,
@@ -1002,6 +1029,7 @@ mod tests {
         let config = Config {
             execution_mode: "trusted-account".into(),
             calendar_id: "fixture@example.com".into(),
+            additional_calendar_ids: vec![],
             claimant: "fixture".into(),
             state_directory: root.path().join("state"),
             allowed_writers: vec![],
@@ -1330,6 +1358,7 @@ mod tests {
         let config = Config {
             execution_mode: "trusted-account".into(),
             calendar_id: "fixture@example.com".into(),
+            additional_calendar_ids: vec![],
             claimant: "fixture".into(),
             state_directory: root.path().join("state"),
             allowed_writers: vec![],

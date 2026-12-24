@@ -57,8 +57,8 @@ pub(crate) fn run(path: &Path) -> Result<()> {
         .map_err(|_| "acceptance_runtime_failed")?;
     runtime.block_on(async{
         let token=credentials.access_token().await?;
-        let calendar=GoogleCalendar::new(config.calendar_id.clone(),token)?;
-        crate::discovery::access_allowed(&config,&calendar.access().await?)?;
+        let calendar=GoogleCalendar::new(token)?;
+        crate::discovery::access_allowed(&config,&config.calendar_id,&calendar.access(&config.calendar_id).await?)?;
         for index in 0..3 {
             let id=receipt["events"][index]["id"].as_str().ok_or("acceptance_id_missing")?.to_owned();
             let nonce=receipt["events"][index]["nonce"].as_str().ok_or("acceptance_nonce_missing")?.to_owned();
@@ -71,7 +71,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
                 let now=crate::clock::sample().map_err(|_|"acceptance_clock_failed")?.wall_ms;
                 let start=chrono::DateTime::from_timestamp_millis(now-60_000).ok_or("acceptance_time_invalid")?.to_rfc3339();
                 let end=chrono::DateTime::from_timestamp_millis(now+240_000).ok_or("acceptance_time_invalid")?.to_rfc3339();
-                calendar.insert_acceptance(&json!({
+                calendar.insert_acceptance(&config.calendar_id,&json!({
                     "id":id,"summary":format!("AUTOCAL NON-EXECUTING ACCEPTANCE {}",index+1),
                     "description":format!("Synthetic authorized API acceptance only. Never execute. Nonce: {nonce}"),
                     "start":{"dateTime":start,"timeZone":"Asia/Tokyo"},
@@ -79,7 +79,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
                     "extendedProperties":{"private":{"autocal.acceptance":"non-executing","autocal.acceptance_nonce":nonce}}
                 })).await?;
             }
-            let event=calendar.get(&id).await?;
+            let event=calendar.get(&config.calendar_id,&id).await?;
             if event.extended_properties.private.get("autocal.acceptance_nonce")!=Some(&nonce)
                 || event.extended_properties.private.get("autocal.acceptance").map(String::as_str)!=Some("non-executing")
                 || !event.attendees.is_empty()
@@ -102,29 +102,29 @@ pub(crate) fn run(path: &Path) -> Result<()> {
                 ("autocal.run_id".into(),nonce.clone()),("autocal.claimant".into(),config.claimant.clone()),
                 ("autocal.state".into(),"CLAIMED".into())
             ]));
-            let claim=calendar.claim(&event,props.clone(),&event.description).await;
+            let claim=calendar.claim(&config.calendar_id,&event,props.clone(),&event.description).await;
             if !matches!(claim,Ok(())|Err(PatchError::Unknown)) {return Err("acceptance_claim_rejected".into());}
-            let claimed=calendar.get(&id).await?;
+            let claimed=calendar.get(&config.calendar_id,&id).await?;
             if claimed.extended_properties.private.get("autocal.run_id")!=Some(&nonce)
                 || claimed.description!=event.description {return Err("acceptance_claim_readback_mismatch".into());}
             receipt["events"][index]["claim_verified"]=json!(true);
             // The stale If-Match is intentionally sent only to this owned, allowlisted test ID.
-            if !matches!(calendar.claim(&event,props,&event.description).await,Err(PatchError::Conflict)) {
+            if !matches!(calendar.claim(&config.calendar_id,&event,props,&event.description).await,Err(PatchError::Conflict)) {
                 return Err("acceptance_expected_stale_etag_412".into());
             }
             receipt["events"][index]["stale_etag_412"]=json!(true);
-            let current=calendar.get(&id).await?;
+            let current=calendar.get(&config.calendar_id,&id).await?;
             let mut props=current.extended_properties.private.clone();
             props.insert("autocal.state".into(),"ACCEPTANCE_COMPLETE_NON_EXECUTING".into());
             let report="API acceptance complete: conditional claim/readback and stale ETag 412 verified. No task, model or Telegram execution. This marked event is intentionally retained.";
             let description=crate::outbox::merge_description(&current.description,report)?;
             receipt["events"][index]["checks"]=json!("RESULT_INTENT");
             crate::auth::durable_json(&receipt_path,&receipt)?;
-            match calendar.result(&current,&description,props,None).await {
+            match calendar.result(&config.calendar_id,&current,&description,props,None).await {
                 Ok(())|Err(PatchError::Unknown)=>{},
                 _=>return Err("acceptance_terminal_result_rejected".into()),
             }
-            let terminal=calendar.get(&id).await?;
+            let terminal=calendar.get(&config.calendar_id,&id).await?;
             if terminal.description!=description || terminal.extended_properties.private.get("autocal.state").map(String::as_str)!=Some("ACCEPTANCE_COMPLETE_NON_EXECUTING") {
                 return Err("acceptance_result_readback_unconfirmed".into());
             }

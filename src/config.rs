@@ -12,7 +12,12 @@ pub(crate) const DIRECT_ALIAS: &str = "autocal-direct";
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub execution_mode: String,
+    /// Primary calendar (also the legacy backup/restore and acceptance calendar).
     pub calendar_id: String,
+    /// Additional product calendars scanned/executed by the same service,
+    /// sharing leases, browser slots, outbox and delivery state.
+    #[serde(default)]
+    pub additional_calendar_ids: Vec<String>,
     pub claimant: String,
     pub state_directory: PathBuf,
     pub allowed_writers: Vec<String>,
@@ -241,6 +246,16 @@ pub(crate) struct ArtifactRequirement {
     pub minimum: u32,
 }
 
+fn valid_calendar_id(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id == id.trim()
+        && id != "primary"
+        && id.len() <= 1024
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-'))
+}
+
 pub(crate) fn private_file(path: &Path) -> Result<Vec<u8>> {
     let uid = rustix::process::getuid();
     if uid.is_root() || uid != rustix::process::geteuid() {
@@ -258,6 +273,20 @@ pub(crate) fn private_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Config {
+    pub(crate) fn calendar_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.calendar_id.clone()];
+        ids.extend(self.additional_calendar_ids.iter().cloned());
+        ids
+    }
+
+    pub(crate) fn is_configured_calendar(&self, calendar_id: &str) -> bool {
+        self.calendar_id == calendar_id
+            || self
+                .additional_calendar_ids
+                .iter()
+                .any(|id| id == calendar_id)
+    }
+
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let mut config: Self =
             serde_json::from_slice(&private_file(path)?).map_err(|_| "invalid_config_json")?;
@@ -267,9 +296,18 @@ impl Config {
 
     pub(crate) fn validate(&mut self) -> Result<()> {
         if self.execution_mode != "trusted-account"
-            || self.calendar_id.trim().is_empty()
-            || self.calendar_id == "primary"
-            || self.calendar_id.len() > 1024
+            || !valid_calendar_id(&self.calendar_id)
+            || self.additional_calendar_ids.len() > 15
+            || self
+                .additional_calendar_ids
+                .iter()
+                .any(|id| !valid_calendar_id(id) || *id == self.calendar_id)
+            || self
+                .additional_calendar_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.additional_calendar_ids.len()
             || !alias(&self.claimant)
             || !self.state_directory.is_absolute()
             || self.allowed_writers.is_empty()
@@ -532,6 +570,7 @@ mod tests {
         let mut config = Config {
             execution_mode: "trusted-account".into(),
             calendar_id: "calendar@example.com".into(),
+            additional_calendar_ids: vec![],
             claimant: "test".into(),
             state_directory: root.path().join("state"),
             allowed_writers: vec!["owner@example.com".into()],
@@ -584,6 +623,7 @@ mod tests {
         Config {
             execution_mode: "trusted-account".into(),
             calendar_id: "calendar@example.com".into(),
+            additional_calendar_ids: vec![],
             claimant: "test".into(),
             state_directory: root.join("state"),
             allowed_writers: vec!["owner@example.com".into()],

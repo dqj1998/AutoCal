@@ -16,18 +16,18 @@ struct Fixture {
 struct LocalCalendar(RefCell<Fixture>);
 
 impl Calendar for LocalCalendar {
-    async fn access(&self) -> Result<Vec<AccessRule>, String> {
+    async fn access(&self, _calendar: &str) -> Result<Vec<AccessRule>, String> {
         Ok(self.0.borrow().access.clone())
     }
 
-    async fn list(&self, _: i64, _: i64, _: Option<&str>) -> Result<Page, String> {
+    async fn list(&self, _calendar: &str, _: i64, _: i64, _: Option<&str>) -> Result<Page, String> {
         Ok(Page {
             items: self.0.borrow().events.clone(),
             next_page_token: None,
         })
     }
 
-    async fn get(&self, id: &str) -> Result<Event, String> {
+    async fn get(&self, _calendar: &str, id: &str) -> Result<Event, String> {
         self.0
             .borrow()
             .events
@@ -39,6 +39,7 @@ impl Calendar for LocalCalendar {
 
     async fn claim(
         &self,
+        _calendar: &str,
         event: &Event,
         properties: BTreeMap<String, String>,
         description: &str,
@@ -95,8 +96,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid fixture")?;
             let calendar = LocalCalendar(RefCell::new(fixture));
             runtime.block_on(async {
-                discover(&calendar, &config, &ledger, now).await?;
-                claim_candidates(&calendar, &config, &ledger, || Ok(now)).await
+                for calendar_id in config.calendar_ids() {
+                    discover(&calendar, &calendar_id, &config, &ledger, now).await?;
+                    claim_candidates(&calendar, &calendar_id, &config, &ledger, || Ok(now)).await?;
+                }
+                Ok::<_, String>(())
             })?;
         }
         ("scan-claim", [_, _, approval, token_file])
@@ -105,13 +109,23 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             ledger.bind_transport("google-calendar-v3")?;
             let token = String::from_utf8(crate::config::private_file(Path::new(token_file))?)
                 .map_err(|_| "access token must be UTF-8")?;
-            let calendar = crate::calendar::GoogleCalendar::new(
-                config.calendar_id.clone(),
-                token.trim().to_owned(),
-            )?;
+            let calendar = crate::calendar::GoogleCalendar::new(token.trim().to_owned())?;
             runtime.block_on(async {
-                discover(&calendar, &config, &ledger, ledger.clock_now()?).await?;
-                claim_candidates(&calendar, &config, &ledger, || ledger.clock_now()).await
+                for calendar_id in config.calendar_ids() {
+                    discover(
+                        &calendar,
+                        &calendar_id,
+                        &config,
+                        &ledger,
+                        ledger.clock_now()?,
+                    )
+                    .await?;
+                    claim_candidates(&calendar, &calendar_id, &config, &ledger, || {
+                        ledger.clock_now()
+                    })
+                    .await?;
+                }
+                Ok::<_, String>(())
             })?;
         }
         ("scan-claim", [_, _, approval]) if approval == "--calendar-access-approved" => {
@@ -123,10 +137,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("oauth_configuration_required")?
                     .access_token()
                     .await?;
-                let calendar =
-                    crate::calendar::GoogleCalendar::new(config.calendar_id.clone(), token)?;
-                discover(&calendar, &config, &ledger, ledger.clock_now()?).await?;
-                claim_candidates(&calendar, &config, &ledger, || ledger.clock_now()).await
+                let calendar = crate::calendar::GoogleCalendar::new(token)?;
+                for calendar_id in config.calendar_ids() {
+                    discover(
+                        &calendar,
+                        &calendar_id,
+                        &config,
+                        &ledger,
+                        ledger.clock_now()?,
+                    )
+                    .await?;
+                    claim_candidates(&calendar, &calendar_id, &config, &ledger, || {
+                        ledger.clock_now()
+                    })
+                    .await?;
+                }
+                Ok::<_, String>(())
             })?;
         }
         _ => return Err(usage().into()),

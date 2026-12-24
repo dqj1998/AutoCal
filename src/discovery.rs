@@ -99,13 +99,17 @@ fn instruction(config: &Config, event: &Event) -> Result<Instruction> {
     })
 }
 
-pub(crate) fn access_allowed(config: &Config, rules: &[AccessRule]) -> Result<()> {
+pub(crate) fn access_allowed(
+    config: &Config,
+    calendar_id: &str,
+    rules: &[AccessRule],
+) -> Result<()> {
     let mut owners = 0;
     for rule in rules {
         // Google secondary calendars also own themselves; this is not a human writer.
         if rule.role == "owner"
             && rule.scope.kind == "user"
-            && rule.scope.value.as_deref() == Some(config.calendar_id.as_str())
+            && rule.scope.value.as_deref() == Some(calendar_id)
         {
             continue;
         }
@@ -134,6 +138,7 @@ pub(crate) fn access_allowed(config: &Config, rules: &[AccessRule]) -> Result<()
 
 pub(crate) fn validate<'a>(
     config: &'a Config,
+    calendar_id: &str,
     event: &Event,
 ) -> Result<(Instruction, &'a Project)> {
     if let Some(window) = &config.acceptance_window
@@ -157,7 +162,7 @@ pub(crate) fn validate<'a>(
         || event.private_copy
         || !event.attendees.is_empty()
         || !event.organizer.is_self
-        || event.organizer.email != config.calendar_id
+        || event.organizer.email != calendar_id
         || !config.allowed_writers.contains(&event.creator.email)
     {
         return Err("event_source_not_allowed".into());
@@ -313,7 +318,14 @@ impl Ledger {
         Ok(())
     }
 
-    fn record(&self, config: &Config, event: &Event, lower: i64, cutoff: i64) -> Result<()> {
+    fn record(
+        &self,
+        config: &Config,
+        calendar_id: &str,
+        event: &Event,
+        lower: i64,
+        cutoff: i64,
+    ) -> Result<()> {
         // Google Calendar synthesizes blank "CANCELLED" tombstones for old
         // occurrences of a rescheduled/deleted recurring series. They carry
         // no user task intent and must not produce cancellation notices.
@@ -341,7 +353,7 @@ impl Ledger {
                 // timeMin filters END, not START: long-running old events are only candidates.
                 return Ok(());
             }
-            match validate(config, event) {
+            match validate(config, calendar_id, event) {
                 Err(reason) => ("REJECTED", reason),
                 Ok((instruction, _)) if cutoff.saturating_sub(instruction.start_ms) > LATE_MS => {
                     ("MISSED", "late_over_30_minutes".into())
@@ -356,7 +368,7 @@ impl Ledger {
             .query_row(
                 "SELECT phase,event_json FROM event_instances
              WHERE calendar_id=?1 AND event_id=?2",
-                params![config.calendar_id, event.id],
+                params![calendar_id, event.id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -394,7 +406,7 @@ impl Ledger {
                     "UPDATE event_instances
                  SET event_json=?3,phase=?4,reason=?5,run_id=NULL,snapshot=NULL,claim_etag=NULL,revived=1
                  WHERE calendar_id=?1 AND event_id=?2",
-                    params![config.calendar_id, event.id, event_json, phase, reason],
+                    params![calendar_id, event.id, event_json, phase, reason],
                 )
                 .map_err(storage)?;
         } else {
@@ -406,7 +418,7 @@ impl Ledger {
                  ON CONFLICT(calendar_id,event_id) DO UPDATE SET
                    event_json=excluded.event_json, phase=excluded.phase, reason=excluded.reason
                  WHERE event_instances.phase = 'CANDIDATE'",
-                    params![config.calendar_id, event.id, event_json, phase, reason],
+                    params![calendar_id, event.id, event_json, phase, reason],
                 )
                 .map_err(storage)?;
         }
@@ -453,17 +465,15 @@ impl Ledger {
 
 pub(crate) async fn discover(
     calendar: &impl Calendar,
+    calendar_id: &str,
     config: &Config,
     ledger: &Ledger,
     cutoff: i64,
 ) -> Result<()> {
     let recent = cutoff.checked_sub(LATE_MS).ok_or("scan_time_overflow")?;
-    let mut lower = ledger
-        .progress(&config.calendar_id)?
-        .unwrap_or(recent)
-        .min(recent);
+    let mut lower = ledger.progress(&calendar_id)?.unwrap_or(recent).min(recent);
     if ledger
-        .progress(&config.calendar_id)?
+        .progress(&calendar_id)?
         .is_some_and(|last| last > cutoff)
     {
         return Err("scan_clock_regressed".into());
@@ -475,6 +485,7 @@ pub(crate) async fn discover(
         loop {
             let page = calendar
                 .list(
+                    calendar_id,
                     lower.checked_sub(1000).ok_or("scan_time_overflow")?,
                     upper.checked_add(1000).ok_or("scan_time_overflow")?,
                     token.as_deref(),
@@ -491,7 +502,7 @@ pub(crate) async fn discover(
                         [&event.id]).map_err(storage)?;
                     continue;
                 }
-                ledger.record(config, &event, lower, cutoff)?;
+                ledger.record(config, calendar_id, &event, lower, cutoff)?;
             }
             token = page.next_page_token;
             match &token {
@@ -505,7 +516,7 @@ pub(crate) async fn discover(
             }
         }
         // Every page is durable before moving the last complete segment boundary.
-        ledger.advance(&config.calendar_id, upper)?;
+        ledger.advance(&calendar_id, upper)?;
         if upper == cutoff {
             return Ok(());
         }
@@ -518,7 +529,12 @@ pub(crate) async fn discover(
 /// run. Reclaim them only when they belong to this claimant and that run is
 /// already terminal on a different event. Copied live claims and terminal
 /// markers on the same event stay blocked.
-fn inherited_terminal_markers(ledger: &Ledger, config: &Config, event: &Event) -> Result<bool> {
+fn inherited_terminal_markers(
+    ledger: &Ledger,
+    config: &Config,
+    calendar_id: &str,
+    event: &Event,
+) -> Result<bool> {
     let properties = &event.extended_properties.private;
     if properties.get("autocal.claimant") != Some(&config.claimant) {
         return Ok(false);
@@ -535,7 +551,7 @@ fn inherited_terminal_markers(ledger: &Ledger, config: &Config, event: &Event) -
         .connection()
         .query_row(
             "SELECT event_id FROM event_instances WHERE calendar_id=?1 AND run_id=?2",
-            params![config.calendar_id, run],
+            params![calendar_id, run],
             |row| row.get(0),
         )
         .optional()
@@ -558,45 +574,41 @@ fn inherited_terminal_markers(ledger: &Ledger, config: &Config, event: &Event) -
 
 pub(crate) async fn claim_candidates(
     calendar: &impl Calendar,
+    calendar_id: &str,
     config: &Config,
     ledger: &Ledger,
     now: impl Fn() -> Result<i64>,
 ) -> Result<()> {
     // ACL is calendar-level authority. creator/organizer alone never establish writer trust.
-    let rules = match calendar.access().await {
+    let rules = match calendar.access(calendar_id).await {
         Ok(rules) => rules,
         Err(error) => {
-            for (id, phase) in ledger.pending(&config.calendar_id)? {
+            for (id, phase) in ledger.pending(calendar_id)? {
                 if phase == "CANDIDATE" {
-                    ledger.state(
-                        &config.calendar_id,
-                        &id,
-                        "CANDIDATE",
-                        "calendar_acl_unverifiable",
-                    )?;
+                    ledger.state(&calendar_id, &id, "CANDIDATE", "calendar_acl_unverifiable")?;
                 }
             }
             return Err(error);
         }
     };
-    if let Err(reason) = access_allowed(config, &rules) {
-        for (id, phase) in ledger.pending(&config.calendar_id)? {
+    if let Err(reason) = access_allowed(config, calendar_id, &rules) {
+        for (id, phase) in ledger.pending(calendar_id)? {
             if phase == "CANDIDATE" {
-                ledger.state(&config.calendar_id, &id, "REJECTED", &reason)?;
+                ledger.state(&calendar_id, &id, "REJECTED", &reason)?;
             }
         }
         return Err(reason);
     }
-    for (id, phase) in ledger.pending(&config.calendar_id)? {
+    for (id, phase) in ledger.pending(calendar_id)? {
         if phase != "CANDIDATE" {
-            reconcile_claim(calendar, config, ledger, &id, &now).await?;
+            reconcile_claim(calendar, calendar_id, config, ledger, &id, &now).await?;
             continue;
         }
-        let event = calendar.get(&id).await?;
-        let (instruction, project) = match validate(config, &event) {
+        let event = calendar.get(calendar_id, &id).await?;
+        let (instruction, project) = match validate(config, calendar_id, &event) {
             Ok(value) => value,
             Err(reason) => {
-                ledger.state(&config.calendar_id, &id, "REJECTED", &reason)?;
+                ledger.state(&calendar_id, &id, "REJECTED", &reason)?;
                 continue;
             }
         };
@@ -604,11 +616,11 @@ pub(crate) async fn claim_candidates(
             .checked_sub(instruction.start_ms)
             .ok_or("age_overflow")?;
         if age < 0 {
-            ledger.state(&config.calendar_id, &id, "CANDIDATE", "rescheduled_not_due")?;
+            ledger.state(&calendar_id, &id, "CANDIDATE", "rescheduled_not_due")?;
             continue;
         }
         if age > LATE_MS {
-            ledger.state(&config.calendar_id, &id, "MISSED", "expired_before_claim")?;
+            ledger.state(&calendar_id, &id, "MISSED", "expired_before_claim")?;
             continue;
         }
         let revived: bool = ledger
@@ -616,7 +628,7 @@ pub(crate) async fn claim_candidates(
             .connection()
             .query_row(
                 "SELECT revived FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
-                params![config.calendar_id, &id],
+                params![calendar_id, &id],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(storage)?
@@ -627,14 +639,14 @@ pub(crate) async fn claim_candidates(
         let own_claimant =
             event.extended_properties.private.get("autocal.claimant") == Some(&config.claimant);
         let inherited_stale = if has_markers && !revived && own_claimant {
-            inherited_terminal_markers(ledger, config, &event)?
+            inherited_terminal_markers(ledger, config, calendar_id, &event)?
         } else {
             false
         };
         let reclaimable_markers = (revived || inherited_stale) && own_claimant;
         if has_markers && !reclaimable_markers {
             ledger.state(
-                &config.calendar_id,
+                &calendar_id,
                 &id,
                 "BLOCKED",
                 "existing_claim_or_terminal_marker",
@@ -653,7 +665,7 @@ pub(crate) async fn claim_candidates(
                run_id=coalesce(run_id, lower(hex(randomblob(16)))), snapshot=?3, claim_etag=?4,
                event_json=?5 WHERE calendar_id=?1 AND event_id=?2 AND phase='CANDIDATE'",
                 params![
-                    config.calendar_id,
+                    calendar_id,
                     id,
                     snapshot.to_string(),
                     event.etag,
@@ -664,7 +676,7 @@ pub(crate) async fn claim_candidates(
         let run: String = transaction
             .query_row(
                 "SELECT run_id FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
-                params![config.calendar_id, id],
+                params![calendar_id, id],
                 |row| row.get(0),
             )
             .map_err(storage)?;
@@ -677,7 +689,7 @@ pub(crate) async fn claim_candidates(
             Ok(description) => description,
             Err(_) => {
                 ledger.state(
-                    &config.calendar_id,
+                    &calendar_id,
                     &id,
                     "NEEDS_REVIEW",
                     "calendar_description_limit_exceeded",
@@ -692,10 +704,13 @@ pub(crate) async fn claim_candidates(
         properties.insert("autocal.run_id".into(), run);
         properties.insert("autocal.claimant".into(), config.claimant.clone());
         properties.insert("autocal.state".into(), "CLAIMED".into());
-        match calendar.claim(&event, properties, &description).await {
+        match calendar
+            .claim(calendar_id, &event, properties, &description)
+            .await
+        {
             Err(PatchError::Conflict) => {
                 ledger.state(
-                    &config.calendar_id,
+                    &calendar_id,
                     &id,
                     "CANDIDATE",
                     "etag_conflict_revalidate_next_scan",
@@ -703,7 +718,7 @@ pub(crate) async fn claim_candidates(
             }
             Err(PatchError::Rejected(code)) => {
                 ledger.state(
-                    &config.calendar_id,
+                    &calendar_id,
                     &id,
                     "CANDIDATE",
                     &format!("claim_rejected_http_{code}"),
@@ -711,7 +726,7 @@ pub(crate) async fn claim_candidates(
             }
             Ok(()) | Err(PatchError::Unknown) => {
                 // Verify actual server state even after HTTP success or lost response.
-                reconcile_claim(calendar, config, ledger, &id, &now).await?;
+                reconcile_claim(calendar, calendar_id, config, ledger, &id, &now).await?;
             }
         }
     }
@@ -720,6 +735,7 @@ pub(crate) async fn claim_candidates(
 
 pub(crate) async fn reconcile_claim(
     calendar: &impl Calendar,
+    calendar_id: &str,
     config: &Config,
     ledger: &Ledger,
     id: &str,
@@ -730,18 +746,18 @@ pub(crate) async fn reconcile_claim(
         .connection()
         .query_row(
             "SELECT run_id,snapshot FROM event_instances WHERE calendar_id=?1 AND event_id=?2",
-            params![config.calendar_id, id],
+            params![calendar_id, id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(storage)?;
     let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage)?;
     let expected: Instruction =
         serde_json::from_value(snapshot["instruction"].clone()).map_err(storage)?;
-    let event = match calendar.get(id).await {
+    let event = match calendar.get(calendar_id, id).await {
         Ok(event) => event,
         Err(_) => {
             return ledger.state(
-                &config.calendar_id,
+                &calendar_id,
                 id,
                 "NEEDS_REVIEW",
                 "claim_response_unverifiable_no_resubmit",
@@ -758,20 +774,20 @@ pub(crate) async fn reconcile_claim(
             == Some("CLAIMED");
     if !own {
         return ledger.state(
-            &config.calendar_id,
+            &calendar_id,
             id,
             "NEEDS_REVIEW",
             "claim_identity_unconfirmed_no_resubmit",
         );
     }
-    let unchanged = validate(config, &event).is_ok_and(|(value, project)| {
+    let unchanged = validate(config, calendar_id, &event).is_ok_and(|(value, project)| {
         value == expected
             && serde_json::to_value(project)
                 .is_ok_and(|project| project == snapshot["verification"])
     });
     if !unchanged {
         return ledger.state(
-            &config.calendar_id,
+            &calendar_id,
             id,
             "NEEDS_REVIEW",
             "claimed_event_changed_no_execution",
@@ -782,14 +798,14 @@ pub(crate) async fn reconcile_claim(
         .ok_or("age_overflow")?;
     if !(0..=LATE_MS).contains(&age) {
         return ledger.state(
-            &config.calendar_id,
+            &calendar_id,
             id,
             "MISSED",
             "claim_confirmed_outside_execution_window",
         );
     }
     ledger.state(
-        &config.calendar_id,
+        &calendar_id,
         id,
         "CLAIMED",
         "conditional_claim_verified_no_execution",

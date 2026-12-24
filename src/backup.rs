@@ -483,8 +483,20 @@ fn prune_snapshots(directory: &Path, retain: usize) -> Result<()> {
     Ok(())
 }
 
+fn calendar_directory(config: &Config, calendar_id: &str) -> PathBuf {
+    if calendar_id == config.calendar_id {
+        config.backup_directory()
+    } else {
+        config
+            .backup_directory()
+            .join("calendars")
+            .join(calendar_id)
+    }
+}
+
 async fn read_all_upcoming(
     calendar: &impl Calendar,
+    calendar_id: &str,
     lower_ms: i64,
 ) -> Result<BTreeMap<String, Event>> {
     let mut events = BTreeMap::new();
@@ -492,7 +504,9 @@ async fn read_all_upcoming(
     let mut seen_tokens = BTreeSet::new();
     let mut pages = 0usize;
     loop {
-        let page = calendar.list_upcoming(lower_ms, token.as_deref()).await?;
+        let page = calendar
+            .list_upcoming(calendar_id, lower_ms, token.as_deref())
+            .await?;
         pages += 1;
         if pages > 10_000 {
             return Err("backup_pagination_limit".into());
@@ -541,12 +555,24 @@ async fn read_all_upcoming(
     Ok(events)
 }
 
-async fn sync_inner(calendar: &impl Calendar, config: &Config, now_ms: i64) -> Result<SyncSummary> {
-    let directory = config.backup_directory();
+async fn sync_inner(
+    calendar: &impl Calendar,
+    config: &Config,
+    calendar_id: &str,
+    now_ms: i64,
+) -> Result<SyncSummary> {
+    if !config.is_configured_calendar(calendar_id) {
+        return Err("backup_calendar_not_configured".into());
+    }
+    let directory = calendar_directory(config, calendar_id);
+    ensure_backup_directory(&config.backup_directory(), true)?;
+    if directory != config.backup_directory() {
+        ensure_backup_directory(&config.backup_directory().join("calendars"), true)?;
+    }
     ensure_backup_directory(&directory, true)?;
-    let rules = calendar.access().await?;
-    access_allowed(config, &rules)?;
-    let upcoming = read_all_upcoming(calendar, now_ms).await?;
+    let rules = calendar.access(calendar_id).await?;
+    access_allowed(config, calendar_id, &rules)?;
+    let upcoming = read_all_upcoming(calendar, calendar_id, now_ms).await?;
     let mut events = Vec::new();
     for (id, event) in upcoming {
         if event.status == "cancelled" {
@@ -564,8 +590,8 @@ async fn sync_inner(calendar: &impl Calendar, config: &Config, now_ms: i64) -> R
         }
         events.push(value);
     }
-    let snapshot = Snapshot::build(config.calendar_id.clone(), now_ms, now_ms, events);
-    let previous = load_snapshot(&directory.join("latest.json"), Some(&config.calendar_id)).ok();
+    let snapshot = Snapshot::build(calendar_id.to_owned(), now_ms, now_ms, events);
+    let previous = load_snapshot(&directory.join("latest.json"), Some(calendar_id)).ok();
     let anomaly = previous.as_ref().and_then(|previous| {
         if previous.event_count > 0 && snapshot.event_count == 0 {
             Some("calendar_backup_now_empty_previous_snapshot_retained".to_string())
@@ -606,12 +632,13 @@ async fn sync_inner(calendar: &impl Calendar, config: &Config, now_ms: i64) -> R
 pub(crate) async fn sync(
     calendar: &impl Calendar,
     config: &Config,
+    calendar_id: &str,
     now_ms: i64,
 ) -> Result<SyncSummary> {
-    match sync_inner(calendar, config, now_ms).await {
+    match sync_inner(calendar, config, calendar_id, now_ms).await {
         Ok(summary) => Ok(summary),
         Err(error) => {
-            let directory = config.backup_directory();
+            let directory = calendar_directory(config, calendar_id);
             if ensure_backup_directory(&directory, true).is_ok() {
                 let mut status = read_status(&directory);
                 status.last_attempt_ms = Some(now_ms);
@@ -746,14 +773,18 @@ fn build_insert_payload(
 pub(crate) async fn plan_restore(
     calendar: &impl Calendar,
     config: &Config,
+    calendar_id: &str,
     snapshot_path: &Path,
     snapshot: &Snapshot,
     now_ms: i64,
 ) -> Result<RestorePlan> {
-    snapshot.validate(Some(&config.calendar_id))?;
-    let rules = calendar.access().await?;
-    access_allowed(config, &rules)?;
-    let current = read_all_upcoming(calendar, now_ms).await?;
+    if !config.is_configured_calendar(calendar_id) {
+        return Err("backup_calendar_not_configured".into());
+    }
+    snapshot.validate(Some(calendar_id))?;
+    let rules = calendar.access(calendar_id).await?;
+    access_allowed(config, calendar_id, &rules)?;
+    let current = read_all_upcoming(calendar, calendar_id, now_ms).await?;
     let backup_ids: BTreeSet<&str> = snapshot
         .events
         .iter()
@@ -765,7 +796,7 @@ pub(crate) async fn plan_restore(
         .filter_map(|event| {
             event["id"]
                 .as_str()
-                .map(|id| (restore_marker(&config.calendar_id, id), id.to_owned()))
+                .map(|id| (restore_marker(&calendar_id, id), id.to_owned()))
         })
         .collect();
     let mut calendar_only = 0usize;
@@ -802,9 +833,9 @@ pub(crate) async fn plan_restore(
             continue;
         }
         future_backup_events += 1;
-        let marker = restore_marker(&config.calendar_id, backup_id);
+        let marker = restore_marker(&calendar_id, backup_id);
         let derived_id = derived_restore_id(&marker);
-        match calendar.lookup(backup_id).await? {
+        match calendar.lookup(calendar_id, backup_id).await? {
             Some(existing) => {
                 if existing.status == "cancelled" {
                     cancelled_in_calendar += 1;
@@ -818,7 +849,7 @@ pub(crate) async fn plan_restore(
                     }
                 }
             }
-            None => match calendar.lookup(&derived_id).await? {
+            None => match calendar.lookup(calendar_id, &derived_id).await? {
                 Some(found) => {
                     if found.extended_properties.private.get(RESTORE_KEY) == Some(&marker)
                         && found.status != "cancelled"
@@ -829,8 +860,7 @@ pub(crate) async fn plan_restore(
                     }
                 }
                 None => {
-                    let payload =
-                        build_insert_payload(raw, &config.calendar_id, backup_id, &marker)?;
+                    let payload = build_insert_payload(raw, &calendar_id, backup_id, &marker)?;
                     missing.push(MissingEvent {
                         backup_id: backup_id.to_owned(),
                         derived_id,
@@ -860,7 +890,7 @@ pub(crate) async fn plan_restore(
         stale_reasons.push("calendar_events_differ_from_snapshot".into());
     }
     Ok(RestorePlan {
-        calendar_id: config.calendar_id.clone(),
+        calendar_id: calendar_id.to_owned(),
         snapshot_path: snapshot_path.to_path_buf(),
         snapshot_sha256: snapshot.sha256.clone(),
         snapshot_completed_at_ms: snapshot.completed_at_ms,
@@ -928,16 +958,22 @@ pub(crate) async fn apply_restore(
     if plan.stale && !allow_calendar_ahead {
         return Err("snapshot_stale_calendar_ahead_requires_explicit_confirmation".into());
     }
-    if plan.calendar_id != config.calendar_id || plan.snapshot_sha256 != snapshot.sha256 {
+    if !config.is_configured_calendar(&plan.calendar_id) || plan.snapshot_sha256 != snapshot.sha256
+    {
         return Err("backup_restore_plan_mismatch".into());
     }
-    let directory = config.backup_directory();
+    let calendar_id = plan.calendar_id.clone();
+    let directory = calendar_directory(config, &calendar_id);
+    ensure_backup_directory(&config.backup_directory(), true)?;
+    if directory != config.backup_directory() {
+        ensure_backup_directory(&config.backup_directory().join("calendars"), true)?;
+    }
     ensure_backup_directory(&directory, true)?;
     let now_ms = plan.now_ms;
     let journal_path = directory.join("restore-journal.json");
     let mut journal_entries: Vec<Value> = Vec::new();
     let mut journal = json!({
-        "calendar_id": config.calendar_id,
+        "calendar_id": calendar_id,
         "snapshot": plan.snapshot_path,
         "snapshot_sha256": plan.snapshot_sha256,
         "planned_missing": plan.missing.len(),
@@ -964,7 +1000,7 @@ pub(crate) async fn apply_restore(
     for item in &plan.missing {
         // Re-check the original id immediately before writing: if the user or
         // another process restored/created it meanwhile, Calendar still wins.
-        match calendar.lookup(&item.backup_id).await {
+        match calendar.lookup(&calendar_id, &item.backup_id).await {
             Ok(Some(existing)) => {
                 let outcome = if existing.status == "cancelled" {
                     "skipped_cancelled_in_calendar"
@@ -985,7 +1021,7 @@ pub(crate) async fn apply_restore(
                 break;
             }
         }
-        match calendar.lookup(&item.derived_id).await {
+        match calendar.lookup(&calendar_id, &item.derived_id).await {
             Ok(Some(found))
                 if found.extended_properties.private.get(RESTORE_KEY)
                     == Some(&item.restore_marker)
@@ -1018,8 +1054,8 @@ pub(crate) async fn apply_restore(
             object.insert("entries".into(), Value::Array(journal_entries.clone()));
         }
         write_private_json(&journal_path, &journal)?;
-        match calendar.insert(&item.payload).await {
-            Ok(_) => match calendar.lookup(&item.derived_id).await {
+        match calendar.insert(&calendar_id, &item.payload).await {
+            Ok(_) => match calendar.lookup(&calendar_id, &item.derived_id).await {
                 Ok(Some(found)) if verified_restored(&found, item) => {
                     restored.push(RestoredItem {
                         backup_id: item.backup_id.clone(),
@@ -1047,27 +1083,29 @@ pub(crate) async fn apply_restore(
                     break;
                 }
             },
-            Err(PatchError::Conflict) => match calendar.lookup(&item.derived_id).await {
-                Ok(Some(found))
-                    if found.extended_properties.private.get(RESTORE_KEY)
-                        == Some(&item.restore_marker) =>
-                {
-                    restored.push(RestoredItem {
-                        backup_id: item.backup_id.clone(),
-                        restored_id: item.derived_id.clone(),
-                        outcome: "reconciled_existing_restored_event".into(),
-                        reason: None,
-                    });
+            Err(PatchError::Conflict) => {
+                match calendar.lookup(&calendar_id, &item.derived_id).await {
+                    Ok(Some(found))
+                        if found.extended_properties.private.get(RESTORE_KEY)
+                            == Some(&item.restore_marker) =>
+                    {
+                        restored.push(RestoredItem {
+                            backup_id: item.backup_id.clone(),
+                            restored_id: item.derived_id.clone(),
+                            outcome: "reconciled_existing_restored_event".into(),
+                            reason: None,
+                        });
+                    }
+                    _ => {
+                        failure = Some("restore_insert_conflict".into());
+                        break;
+                    }
                 }
-                _ => {
-                    failure = Some("restore_insert_conflict".into());
-                    break;
-                }
-            },
+            }
             Err(PatchError::Unknown) => {
                 // Never replay the insert. GET the deterministic id to see
                 // whether the lost reply actually created the event.
-                match calendar.lookup(&item.derived_id).await {
+                match calendar.lookup(&calendar_id, &item.derived_id).await {
                     Ok(Some(found))
                         if found.extended_properties.private.get(RESTORE_KEY)
                             == Some(&item.restore_marker) =>
@@ -1117,7 +1155,7 @@ pub(crate) async fn apply_restore(
     let completed_ms = unix_ms().unwrap_or(now_ms);
     let receipt = json!({
         "status": status,
-        "calendar_id": config.calendar_id,
+        "calendar_id": calendar_id,
         "snapshot": plan.snapshot_path,
         "snapshot_sha256": plan.snapshot_sha256,
         "operator": options.operator,
@@ -1208,15 +1246,26 @@ fn reject_unknown_options(args: &[String], allowed: &[&str], flags: &[&str]) -> 
     Ok(())
 }
 
-fn select_snapshot(config: &Config, explicit: Option<&str>) -> Result<(PathBuf, Snapshot, usize)> {
-    let directory = config.backup_directory();
+fn select_snapshot(
+    config: &Config,
+    explicit: Option<&str>,
+    calendar_id: Option<&str>,
+) -> Result<(PathBuf, Snapshot, usize)> {
     if let Some(path) = explicit {
         let path = PathBuf::from(path);
-        let snapshot = load_snapshot(&path, Some(&config.calendar_id))?;
+        let snapshot = load_snapshot(&path, None)?;
+        if !config.is_configured_calendar(&snapshot.calendar_id) {
+            return Err("backup_snapshot_calendar_not_configured".into());
+        }
         return Ok((path, snapshot, 0));
     }
+    let calendar_id = calendar_id.unwrap_or(config.calendar_id.as_str());
+    if !config.is_configured_calendar(calendar_id) {
+        return Err("backup_calendar_not_configured".into());
+    }
+    let directory = calendar_directory(config, calendar_id);
     ensure_backup_directory(&directory, false)?;
-    let snapshots = load_all_snapshots(&directory, Some(&config.calendar_id))?;
+    let snapshots = load_all_snapshots(&directory, Some(calendar_id))?;
     if snapshots.is_empty() {
         return Err("backup_snapshot_missing".into());
     }
@@ -1237,8 +1286,8 @@ fn select_snapshot(config: &Config, explicit: Option<&str>) -> Result<(PathBuf, 
     Err("backup_snapshot_empty".into())
 }
 
-fn status_json(config: &Config) -> Result<Value> {
-    let directory = config.backup_directory();
+fn status_json(config: &Config, calendar_id: &str) -> Result<Value> {
+    let directory = calendar_directory(config, calendar_id);
     let status = if directory.exists() {
         ensure_backup_directory(&directory, false)?;
         read_status(&directory)
@@ -1246,11 +1295,12 @@ fn status_json(config: &Config) -> Result<Value> {
         BackupStatus::default()
     };
     let snapshots = if directory.exists() {
-        load_all_snapshots(&directory, Some(&config.calendar_id))?
+        load_all_snapshots(&directory, Some(calendar_id))?
     } else {
         Vec::new()
     };
     Ok(json!({
+        "calendar_id": calendar_id,
         "directory": directory,
         "retain": config.backup_retain(),
         "status": status,
@@ -1265,19 +1315,29 @@ fn status_json(config: &Config) -> Result<Value> {
     }))
 }
 
+fn status_all_json(config: &Config) -> Value {
+    let mut calendars = Vec::new();
+    for calendar_id in config.calendar_ids() {
+        match status_json(config, &calendar_id) {
+            Ok(value) => calendars.push(value),
+            Err(error) => calendars.push(json!({
+                "calendar_id": calendar_id,
+                "directory": calendar_directory(config, &calendar_id),
+                "error": error,
+            })),
+        }
+    }
+    json!({"calendars": calendars})
+}
+
 pub(crate) fn doctor_status(config: &Config) -> Value {
-    status_json(config).unwrap_or_else(|error| {
-        json!({
-            "directory": config.backup_directory(),
-            "error": error,
-        })
-    })
+    status_all_json(config)
 }
 
 pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<()> {
     match args {
         [command] if command == "status" || command == "list" => {
-            println!("{}", status_json(config)?);
+            println!("{}", status_all_json(config));
             Ok(())
         }
         [command, rest @ ..] if command == "sync" => {
@@ -1290,36 +1350,48 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
                 .build()
                 .map_err(|_| "backup_runtime_unavailable")?;
             let now_ms = unix_ms()?;
-            let summary = runtime.block_on(async {
-                let source = crate::scheduler::Source::connect(config, fixture.map(Path::new)).await?;
-                sync(&source, config, now_ms).await
-            })?;
-            println!(
-                "{}",
-                json!({
-                    "synced": true,
+            let mut synced = Vec::new();
+            for calendar_id in config.calendar_ids() {
+                let summary = runtime.block_on(async {
+                    let source =
+                        crate::scheduler::Source::connect(config, fixture.map(Path::new)).await?;
+                    sync(&source, config, &calendar_id, now_ms).await
+                })?;
+                synced.push(json!({
+                    "calendar_id": calendar_id,
                     "snapshot": summary.snapshot_path,
                     "event_count": summary.event_count,
                     "captured_at_ms": summary.captured_at_ms,
                     "sha256": summary.sha256,
                     "anomaly": summary.anomaly,
-                })
-            );
+                }));
+            }
+            println!("{}", json!({"synced": true, "calendars": synced}));
             Ok(())
         }
         [command, sub, rest @ ..] if command == "restore" && sub == "plan" => {
-            reject_unknown_options(rest, &["--snapshot", "--fixture"], &[])?;
+            reject_unknown_options(rest, &["--snapshot", "--fixture", "--calendar"], &[])?;
             let fixture = option_value(rest, "--fixture")?;
             let explicit = option_value(rest, "--snapshot")?;
-            let (path, snapshot, skipped_empty) = select_snapshot(config, explicit)?;
+            let calendar = option_value(rest, "--calendar")?;
+            let (path, snapshot, skipped_empty) = select_snapshot(config, explicit, calendar)?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "backup_runtime_unavailable")?;
             let now_ms = unix_ms()?;
             let plan = runtime.block_on(async {
-                let source = crate::scheduler::Source::connect(config, fixture.map(Path::new)).await?;
-                plan_restore(&source, config, &path, &snapshot, now_ms).await
+                let source =
+                    crate::scheduler::Source::connect(config, fixture.map(Path::new)).await?;
+                plan_restore(
+                    &source,
+                    config,
+                    &snapshot.calendar_id,
+                    &path,
+                    &snapshot,
+                    now_ms,
+                )
+                .await
             })?;
             let mut summary = plan.summary_json();
             summary["skipped_newer_empty_snapshots"] = json!(skipped_empty);
@@ -1332,6 +1404,7 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
                 &[
                     "--snapshot",
                     "--fixture",
+                    "--calendar",
                     "--operator",
                     "--reason",
                     "--evidence",
@@ -1342,6 +1415,7 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
             )?;
             let fixture = option_value(rest, "--fixture")?;
             let explicit = option_value(rest, "--snapshot")?;
+            let calendar = option_value(rest, "--calendar")?;
             let operator = option_value(rest, "--operator")?.ok_or("missing_--operator")?;
             let reason = option_value(rest, "--reason")?.ok_or("missing_--reason")?;
             let evidence = option_value(rest, "--evidence")?.ok_or("missing_--evidence")?;
@@ -1352,12 +1426,12 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
                 .parse()
                 .map_err(|_| "invalid_--confirm-missing")?;
             let allow_calendar_ahead = rest.iter().any(|item| item == "--allow-calendar-ahead");
-            if confirm_calendar != config.calendar_id {
-                return Err("restore_confirmation_calendar_mismatch".into());
-            }
             let _lock = crate::supervisor::exclusive_lock(&config.state_directory)
                 .map_err(|_| "stop_service_before_backup_restore")?;
-            let (path, snapshot, skipped_empty) = select_snapshot(config, explicit)?;
+            let (path, snapshot, skipped_empty) = select_snapshot(config, explicit, calendar)?;
+            if confirm_calendar != snapshot.calendar_id {
+                return Err("restore_confirmation_calendar_mismatch".into());
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1367,7 +1441,15 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
                 .block_on(async {
                     let source =
                         crate::scheduler::Source::connect(config, fixture.map(Path::new)).await?;
-                    let plan = plan_restore(&source, config, &path, &snapshot, now_ms).await?;
+                    let plan = plan_restore(
+                        &source,
+                        config,
+                        &snapshot.calendar_id,
+                        &path,
+                        &snapshot,
+                        now_ms,
+                    )
+                    .await?;
                     Ok::<_, String>((source, plan))
                 })?;
             if plan.stale && !allow_calendar_ahead {
@@ -1402,7 +1484,7 @@ pub(crate) fn cli(args: &[String], config: &Config, ledger: &Ledger) -> Result<(
                 Err("backup_restore_incomplete".into())
             }
         }
-        _ => Err("Usage: autocal backup status|list --config FILE; backup sync --config FILE [--fixture DIR]; backup restore plan [--snapshot FILE] --config FILE [--fixture DIR]; backup restore apply [--snapshot FILE] --operator O --reason R --evidence E --confirm-calendar ID --confirm-missing N [--allow-calendar-ahead] --config FILE".into()),
+        _ => Err("Usage: autocal backup status|list --config FILE; backup sync --config FILE [--fixture DIR]; backup restore plan [--calendar ID] [--snapshot FILE] --config FILE [--fixture DIR]; backup restore apply [--calendar ID] [--snapshot FILE] --operator O --reason R --evidence E --confirm-calendar ID --confirm-missing N [--allow-calendar-ahead] --config FILE".into()),
     }
 }
 

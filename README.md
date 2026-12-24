@@ -208,6 +208,32 @@ quitting Chrome), then set each profile's BrowserSkill **Browser name** to the
 configured slot string and keep that profile open and connected. BrowserSkill
 rejects an unqualified session when multiple browsers are connected.
 
+### Multiple calendars in one AutoCal service
+
+One service can scan and execute events from several Google Calendars while
+keeping a single gate database, repository leases, browser slots, outbox and
+Telegram delivery:
+
+```json
+{
+  "calendar_id": "primary@group.calendar.google.com",
+  "additional_calendar_ids": [
+    "product-b@group.calendar.google.com",
+    "product-c@group.calendar.google.com"
+  ]
+}
+```
+
+`calendar_id` remains the primary calendar (also used for the legacy bounded
+acceptance flow and as the default backup/restore calendar). Every configured
+calendar is validated for writer ACLs and event `organizer.email` before
+discovery, and every event is keyed by `(calendar_id, event_id)` in the ledger;
+claims, progress and results are written back to the event's own calendar.
+Backups keep the primary calendar under the existing backup directory root and
+store additional calendars under `calendars/<calendar_id>/`. Restore plans and
+applies accept `--calendar <id>` (or derive the calendar from `--snapshot`);
+`--confirm-calendar` must match that calendar.
+
 The deployment uses the approved OpenRouter model. Each generic project currently
 has only a `git diff --check HEAD` check and **empty task coverage**: successful
 execution remains `UNVERIFIED`, not `SUCCEEDED`, until meaningful project-specific

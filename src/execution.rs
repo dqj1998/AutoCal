@@ -487,22 +487,36 @@ async fn admit_candidate(
     }
     let (_, info) = upstream(app, project, Method::GET, "/api/info", Bytes::new()).await?;
     check_info(app, project, &info)?;
+    let calendar_id: String = with_gate(app, {
+        let run = run.clone();
+        move |gate| {
+            gate.connection()
+                .query_row(
+                    "SELECT calendar_id FROM event_instances WHERE run_id=?1",
+                    [&run],
+                    |row| row.get(0),
+                )
+                .map_err(|_| failed("calendar_instance_missing"))
+        }
+    })
+    .await?;
     let source = crate::scheduler::Source::connect(config, app.fixture.as_deref())
         .await
         .map_err(|_| failed("calendar_preflight_failed"))?;
     crate::discovery::access_allowed(
         config,
+        &calendar_id,
         &source
-            .access()
+            .access(&calendar_id)
             .await
             .map_err(|_| failed("calendar_acl_unavailable"))?,
     )
     .map_err(|_| failed("calendar_acl_changed"))?;
     let event = source
-        .get(&event_id)
+        .get(&calendar_id, &event_id)
         .await
         .map_err(|_| failed("calendar_recheck_unavailable"))?;
-    let current = crate::discovery::validate(config, &event);
+    let current = crate::discovery::validate(config, &calendar_id, &event);
     let age = now_ms()?.saturating_sub(instruction.start_ms);
     let unchanged = current.is_ok_and(|(value, project)| {
         value == instruction
@@ -976,9 +990,23 @@ async fn dispatch_prepared(
     source: &crate::scheduler::Source,
     record_intent: bool,
 ) -> std::result::Result<(), Fault> {
-    let fresh = source.get(event_id).await;
+    let calendar_id: String = with_gate(app, {
+        let run = run.to_owned();
+        move |gate| {
+            gate.connection()
+                .query_row(
+                    "SELECT calendar_id FROM event_instances WHERE run_id=?1",
+                    [&run],
+                    |row| row.get(0),
+                )
+                .map_err(|_| failed("calendar_instance_missing"))
+        }
+    })
+    .await?;
+    let fresh = source.get(&calendar_id, event_id).await;
     if !fresh.is_ok_and(|event| {
-        crate::discovery::validate(config, &event).is_ok_and(|(value, _)| value == *instruction)
+        crate::discovery::validate(config, &calendar_id, &event)
+            .is_ok_and(|(value, _)| value == *instruction)
             && event
                 .extended_properties
                 .private

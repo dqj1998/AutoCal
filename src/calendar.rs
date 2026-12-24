@@ -135,33 +135,48 @@ pub(crate) enum PatchError {
 }
 
 pub(crate) trait Calendar {
-    async fn access(&self) -> Result<Vec<AccessRule>>;
-    async fn list(&self, lower_ms: i64, upper_ms: i64, page: Option<&str>) -> Result<Page>;
-    async fn get(&self, id: &str) -> Result<Event>;
+    async fn access(&self, calendar: &str) -> Result<Vec<AccessRule>>;
+    async fn list(
+        &self,
+        calendar: &str,
+        lower_ms: i64,
+        upper_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page>;
+    async fn get(&self, calendar: &str, id: &str) -> Result<Event>;
     async fn claim(
         &self,
+        calendar: &str,
         event: &Event,
         properties: BTreeMap<String, String>,
         description: &str,
     ) -> std::result::Result<(), PatchError>;
     async fn result(
         &self,
+        calendar: &str,
         _event: &Event,
         _description: &str,
         _properties: BTreeMap<String, String>,
         _end: Option<Value>,
     ) -> std::result::Result<(), PatchError> {
+        let _ = calendar;
         Err(PatchError::Rejected(501))
     }
     /// Open-ended future listing used only by read-only backups. It never
     /// supplies a syncToken and never mixes one with time bounds.
-    async fn list_upcoming(&self, lower_ms: i64, page: Option<&str>) -> Result<Page> {
-        self.list(lower_ms, 253_402_300_799_000, page).await
+    async fn list_upcoming(
+        &self,
+        calendar: &str,
+        lower_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
+        self.list(calendar, lower_ms, 253_402_300_799_000, page)
+            .await
     }
     /// Distinguishes a definitely absent event (404) from an unknown read
     /// error. Restore aborts on the latter and never treats it as missing.
-    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
-        match self.get(id).await {
+    async fn lookup(&self, calendar: &str, id: &str) -> Result<Option<Event>> {
+        match self.get(calendar, id).await {
             Ok(event) => Ok(Some(event)),
             Err(error)
                 if error == "calendar_http_404"
@@ -176,7 +191,12 @@ pub(crate) trait Calendar {
     }
     /// Creates one event with a caller-supplied id so a lost response can be
     /// reconciled by GET instead of blindly inserting a duplicate.
-    async fn insert(&self, _event: &Value) -> std::result::Result<Event, PatchError> {
+    async fn insert(
+        &self,
+        calendar: &str,
+        _event: &Value,
+    ) -> std::result::Result<Event, PatchError> {
+        let _ = calendar;
         Err(PatchError::Rejected(501))
     }
 }
@@ -185,19 +205,18 @@ pub(crate) struct GoogleCalendar {
     client: reqwest::Client,
     base: reqwest::Url,
     drive: reqwest::Url,
-    calendar: String,
     token: String,
 }
 
 impl GoogleCalendar {
-    pub(crate) async fn insert_acceptance(&self, event: &Value) -> Result<Event> {
+    pub(crate) async fn insert_acceptance(&self, calendar: &str, event: &Value) -> Result<Event> {
         if event["extendedProperties"]["private"]["autocal.acceptance"] != "non-executing" {
             return Err("only_nonexecuting_acceptance_insert_supported".into());
         }
         serde_json::from_value(
             self.json(
                 self.client
-                    .post(self.url(&["events"])?)
+                    .post(self.url(calendar, &["events"])?)
                     .query(&[("sendUpdates", "none")])
                     .json(event),
             )
@@ -205,7 +224,7 @@ impl GoogleCalendar {
         )
         .map_err(|_| "acceptance_insert_response_unknown_no_retry".into())
     }
-    pub(crate) fn new(calendar: String, token: String) -> Result<Self> {
+    pub(crate) fn new(token: String) -> Result<Self> {
         if token.trim().is_empty() || token.len() > 16_384 || token.contains(['\r', '\n']) {
             return Err("invalid_access_token".into());
         }
@@ -219,17 +238,22 @@ impl GoogleCalendar {
                 .map_err(|_| "calendar_client_unavailable")?,
             base: reqwest::Url::parse("https://www.googleapis.com/calendar/v3/").unwrap(),
             drive: reqwest::Url::parse("https://www.googleapis.com/drive/v3/").unwrap(),
-            calendar,
             token,
         })
     }
 
-    fn url(&self, suffix: &[&str]) -> Result<reqwest::Url> {
+    fn url(&self, calendar: &str, suffix: &[&str]) -> Result<reqwest::Url> {
+        if calendar.trim().is_empty()
+            || calendar.len() > 1024
+            || calendar.chars().any(char::is_control)
+        {
+            return Err("invalid_calendar_id".into());
+        }
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| "invalid_calendar_origin")?
             .pop_if_empty()
-            .extend(["calendars", &self.calendar])
+            .extend(["calendars", calendar])
             .extend(suffix);
         Ok(url)
     }
@@ -319,12 +343,13 @@ impl GoogleCalendar {
 
     pub(crate) async fn list_upcoming_raw(
         &self,
+        calendar: &str,
         lower_ms: i64,
         page: Option<&str>,
     ) -> Result<Page> {
         // Keep pages small enough that one response stays under the 8 MiB
         // read_json cap even with full descriptions and recurring expansion.
-        let mut request = self.client.get(self.url(&["events"])?).query(&[
+        let mut request = self.client.get(self.url(calendar, &["events"])?).query(&[
             ("singleEvents", "true"),
             ("showDeleted", "false"),
             ("maxResults", "250"),
@@ -336,10 +361,10 @@ impl GoogleCalendar {
         serde_json::from_value(self.json(request).await?).map_err(|_| "invalid_events_page".into())
     }
 
-    pub(crate) async fn lookup_raw(&self, id: &str) -> Result<Option<Event>> {
+    pub(crate) async fn lookup_raw(&self, calendar: &str, id: &str) -> Result<Option<Event>> {
         let response = self
             .client
-            .get(self.url(&["events", id])?)
+            .get(self.url(calendar, &["events", id])?)
             .bearer_auth(&self.token)
             .send()
             .await
@@ -360,11 +385,15 @@ impl GoogleCalendar {
 
     pub(crate) async fn insert_event(
         &self,
+        calendar: &str,
         event: &Value,
     ) -> std::result::Result<Event, PatchError> {
         let response = self
             .client
-            .post(self.url(&["events"]).map_err(|_| PatchError::Unknown)?)
+            .post(
+                self.url(calendar, &["events"])
+                    .map_err(|_| PatchError::Unknown)?,
+            )
             .bearer_auth(&self.token)
             .query(&[("sendUpdates", "none")])
             .json(event)
@@ -425,6 +454,7 @@ fn timestamp(ms: i64) -> Result<String> {
 impl Calendar for GoogleCalendar {
     async fn result(
         &self,
+        calendar: &str,
         event: &Event,
         description: &str,
         properties: BTreeMap<String, String>,
@@ -438,7 +468,7 @@ impl Calendar for GoogleCalendar {
         let response = self
             .client
             .patch(
-                self.url(&["events", &event.id])
+                self.url(calendar, &["events", &event.id])
                     .map_err(|_| PatchError::Unknown)?,
             )
             .bearer_auth(&self.token)
@@ -455,14 +485,14 @@ impl Calendar for GoogleCalendar {
             _ => Err(PatchError::Unknown),
         }
     }
-    async fn access(&self) -> Result<Vec<AccessRule>> {
+    async fn access(&self, calendar: &str) -> Result<Vec<AccessRule>> {
         let mut rules = Vec::new();
         let mut page: Option<String> = None;
         let mut seen = std::collections::BTreeSet::new();
         loop {
             let mut request = self
                 .client
-                .get(self.url(&["acl"])?)
+                .get(self.url(calendar, &["acl"])?)
                 .query(&[("maxResults", "250")]);
             if let Some(page) = &page {
                 request = request.query(&[("pageToken", page)]);
@@ -482,20 +512,35 @@ impl Calendar for GoogleCalendar {
         }
     }
 
-    async fn list_upcoming(&self, lower_ms: i64, page: Option<&str>) -> Result<Page> {
-        self.list_upcoming_raw(lower_ms, page).await
+    async fn list_upcoming(
+        &self,
+        calendar: &str,
+        lower_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
+        self.list_upcoming_raw(calendar, lower_ms, page).await
     }
 
-    async fn lookup(&self, id: &str) -> Result<Option<Event>> {
-        self.lookup_raw(id).await
+    async fn lookup(&self, calendar: &str, id: &str) -> Result<Option<Event>> {
+        self.lookup_raw(calendar, id).await
     }
 
-    async fn insert(&self, event: &Value) -> std::result::Result<Event, PatchError> {
-        self.insert_event(event).await
+    async fn insert(
+        &self,
+        calendar: &str,
+        event: &Value,
+    ) -> std::result::Result<Event, PatchError> {
+        self.insert_event(calendar, event).await
     }
 
-    async fn list(&self, lower_ms: i64, upper_ms: i64, page: Option<&str>) -> Result<Page> {
-        let mut request = self.client.get(self.url(&["events"])?).query(&[
+    async fn list(
+        &self,
+        calendar: &str,
+        lower_ms: i64,
+        upper_ms: i64,
+        page: Option<&str>,
+    ) -> Result<Page> {
+        let mut request = self.client.get(self.url(calendar, &["events"])?).query(&[
             ("singleEvents", "true"),
             ("showDeleted", "true"),
             ("maxResults", "250"),
@@ -509,9 +554,9 @@ impl Calendar for GoogleCalendar {
         serde_json::from_value(self.json(request).await?).map_err(|_| "invalid_events_page".into())
     }
 
-    async fn get(&self, id: &str) -> Result<Event> {
+    async fn get(&self, calendar: &str, id: &str) -> Result<Event> {
         let event: Event = serde_json::from_value(
-            self.json(self.client.get(self.url(&["events", id])?))
+            self.json(self.client.get(self.url(calendar, &["events", id])?))
                 .await?,
         )
         .map_err(|_| "invalid_event_response")?;
@@ -523,6 +568,7 @@ impl Calendar for GoogleCalendar {
 
     async fn claim(
         &self,
+        calendar: &str,
         event: &Event,
         properties: BTreeMap<String, String>,
         description: &str,
@@ -530,7 +576,7 @@ impl Calendar for GoogleCalendar {
         let response = self
             .client
             .patch(
-                self.url(&["events", &event.id])
+                self.url(calendar, &["events", &event.id])
                     .map_err(|_| PatchError::Unknown)?,
             )
             .bearer_auth(&self.token)
@@ -608,11 +654,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let router = Router::new().fallback(handler).with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let mut client = GoogleCalendar::new(
-            "calendar/id@example.com".into(),
-            "synthetic-access-token".into(),
-        )
-        .unwrap();
+        let mut client = GoogleCalendar::new("synthetic-access-token".into()).unwrap();
         client.drive = reqwest::Url::parse(&format!("http://{address}/drive/v3/")).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("plan.pdf");
@@ -691,26 +733,33 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let router = Router::new().fallback(handler).with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let mut client = GoogleCalendar::new(
-            "calendar/id@example.com".into(),
-            "synthetic-access-token".into(),
-        )
-        .unwrap();
+        let mut client = GoogleCalendar::new("synthetic-access-token".into()).unwrap();
         client.base = reqwest::Url::parse(&format!("http://{address}/calendar/v3/")).unwrap();
-        assert_eq!(client.access().await.unwrap().len(), 1);
         assert_eq!(
             client
-                .list(0, 60_000, Some("page-one"))
+                .access("calendar/id@example.com")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            client
+                .list("calendar/id@example.com", 0, 60_000, Some("page-one"))
                 .await
                 .unwrap()
                 .next_page_token
                 .as_deref(),
             Some("page-two")
         );
-        let event = client.get("instance").await.unwrap();
+        let event = client
+            .get("calendar/id@example.com", "instance")
+            .await
+            .unwrap();
         assert!(matches!(
             client
                 .claim(
+                    "calendar/id@example.com",
                     &event,
                     BTreeMap::from([("autocal.run_id".into(), "run".into())]),
                     "AutoCal CLAIMED"
