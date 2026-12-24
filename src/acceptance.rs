@@ -120,7 +120,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
             let description=crate::outbox::merge_description(&current.description,report)?;
             receipt["events"][index]["checks"]=json!("RESULT_INTENT");
             crate::auth::durable_json(&receipt_path,&receipt)?;
-            match calendar.result(&current,&description,props).await {
+            match calendar.result(&current,&description,props,None).await {
                 Ok(())|Err(PatchError::Unknown)=>{},
                 _=>return Err("acceptance_terminal_result_rejected".into()),
             }

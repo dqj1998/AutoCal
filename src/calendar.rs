@@ -149,6 +149,7 @@ pub(crate) trait Calendar {
         _event: &Event,
         _description: &str,
         _properties: BTreeMap<String, String>,
+        _end: Option<Value>,
     ) -> std::result::Result<(), PatchError> {
         Err(PatchError::Rejected(501))
     }
@@ -427,7 +428,13 @@ impl Calendar for GoogleCalendar {
         event: &Event,
         description: &str,
         properties: BTreeMap<String, String>,
+        end: Option<Value>,
     ) -> std::result::Result<(), PatchError> {
+        let mut body =
+            json!({"description":description, "extendedProperties":{"private":properties}});
+        if let Some(end) = end {
+            body["end"] = end;
+        }
         let response = self
             .client
             .patch(
@@ -437,7 +444,7 @@ impl Calendar for GoogleCalendar {
             .bearer_auth(&self.token)
             .header(reqwest::header::IF_MATCH, &event.etag)
             .query(&[("sendUpdates", "none")])
-            .json(&json!({"description":description, "extendedProperties":{"private":properties}}))
+            .json(&body)
             .send()
             .await
             .map_err(|_| PatchError::Unknown)?;

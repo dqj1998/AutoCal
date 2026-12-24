@@ -94,7 +94,7 @@ impl Calendar for Source {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
             Self::Google(client) => client.claim(event, properties, description).await,
-            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties),
+            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties, None),
         }
     }
     async fn result(
@@ -102,11 +102,12 @@ impl Calendar for Source {
         event: &Event,
         description: &str,
         properties: BTreeMap<String, String>,
+        end: Option<Value>,
     ) -> std::result::Result<(), PatchError> {
         match self {
             Self::Unavailable => Err(PatchError::Rejected(503)),
-            Self::Google(client) => client.result(event, description, properties).await,
-            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties),
+            Self::Google(client) => client.result(event, description, properties, end).await,
+            Self::Fixture(path) => fixture_patch(path, event, Some(description), properties, end),
         }
     }
     async fn list_upcoming(&self, _lower_ms: i64, _page: Option<&str>) -> Result<Page> {
@@ -157,6 +158,7 @@ fn fixture_patch(
     event: &Event,
     description: Option<&str>,
     properties: BTreeMap<String, String>,
+    end: Option<Value>,
 ) -> std::result::Result<(), PatchError> {
     let mut fixture = load(path).map_err(|_| PatchError::Unknown)?;
     let current = fixture
@@ -170,6 +172,9 @@ fn fixture_patch(
     current.extended_properties.private = properties;
     if let Some(text) = description {
         current.description = text.into();
+    }
+    if let Some(end) = end {
+        current.extra.insert("end".into(), end);
     }
     current.etag.push('x');
     crate::auth::durable_json(path, &fixture).map_err(|_| PatchError::Unknown)

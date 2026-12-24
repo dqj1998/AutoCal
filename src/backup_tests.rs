@@ -184,6 +184,7 @@ impl Calendar for Fake {
         _event: &Event,
         _description: &str,
         _properties: BTreeMap<String, String>,
+        _end: Option<Value>,
     ) -> std::result::Result<(), PatchError> {
         self.results.set(self.results.get() + 1);
         Err(PatchError::Rejected(500))

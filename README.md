@@ -479,7 +479,11 @@ documents; invalid/oversized files never fall back to document upload.
 
 Execution result, Calendar delivery and each Telegram part are independent.
 Calendar writes fresh-read ETag patches and preserves user text around the
-AutoCal section. Lost writes are GET-reconciled, not blindly patched again.
+AutoCal section. On terminal delivery AutoCal also shrinks a one-off timed
+event's `end` to the completion time rounded up to the next whole minute (never
+before `start`, only when earlier than the current `end`); recurring instances
+and all-day events are left untouched. Lost writes are GET-reconciled, not
+blindly patched again.
 Confirmed Telegram parts are not resent; uncertain delivery is `UNKNOWN`, not
 exactly-once. Rate limits respect `retry_after`; retryable failures stop after
 eight attempts. Calendar credential failure does not disable independent

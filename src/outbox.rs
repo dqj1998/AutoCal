@@ -237,8 +237,24 @@ pub(crate) fn finish(
     } else {
         "NOT_CLAIMED"
     };
+    // Prefer the archived completion timestamp (UTC) so delayed result recovery
+    // still shrinks the timebox to when the task actually finished.
+    let completed_ms = transaction
+        .query_row(
+            "SELECT completed_at FROM completed_runs WHERE run_id=?1",
+            [run],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| "completed_time_query_failed")?
+        .and_then(|text| {
+            chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|naive| naive.and_utc().timestamp_millis())
+        })
+        .unwrap_or(now);
     transaction.execute("INSERT INTO delivery_outbox(run_id,channel,part,phase,payload) VALUES (?1,'calendar',0,?2,?3)",
-        params![run,calendar_phase,json!({"event":event,"result":result,"summary":summary(result)}).to_string()])
+        params![run,calendar_phase,json!({"event":event,"result":result,"summary":summary(result),"completed_ms":completed_ms}).to_string()])
         .map_err(|_| "calendar_outbox_failed")?;
     let telegram_phase = if config
         .service
@@ -450,7 +466,9 @@ pub(crate) async fn progress(
         let mut properties = props.clone();
         properties.insert("autocal.progress".into(), row.phase.clone());
         properties.insert("autocal.progress_ms".into(), now.to_string());
-        let _ = calendar.result(&event, &description, properties).await;
+        let _ = calendar
+            .result(&event, &description, properties, None)
+            .await;
         gate.connection()
             .execute(
                 "INSERT INTO calendar_progress(run_id,last_ms,phase,reason) VALUES(?1,?2,?3,?4)
@@ -727,6 +745,52 @@ fn prepare_telegram(
     Ok((method.into(), form))
 }
 
+/// Compute the shortened `end` object for a one-off timed event whose task has
+/// completed at `completed_ms`: round completion up to the next whole minute,
+/// never before the event start, and only if that is earlier than the current
+/// end. Returns None for recurring/all-day events or when no trim is possible.
+pub(crate) fn trim_end(event: &crate::calendar::Event, completed_ms: i64) -> Option<Value> {
+    if event.extra.contains_key("recurrence") || event.extra.contains_key("recurringEventId") {
+        return None;
+    }
+    let start_ms = event.start.milliseconds().ok()?;
+    let end_time: crate::calendar::EventTime =
+        serde_json::from_value(event.extra.get("end")?.clone()).ok()?;
+    if end_time.date.is_some() {
+        return None;
+    }
+    let end_ms = end_time.milliseconds().ok()?;
+    let rounded = completed_ms.div_euclid(60_000).saturating_mul(60_000)
+        + if completed_ms.rem_euclid(60_000) > 0 {
+            60_000
+        } else {
+            0
+        };
+    let new_ms = rounded.max(start_ms);
+    if new_ms >= end_ms {
+        return None;
+    }
+    let original = end_time.date_time.as_ref()?;
+    let new_date_time = if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(original) {
+        let offset = *parsed.offset();
+        chrono::DateTime::from_timestamp_millis(new_ms)?
+            .with_timezone(&offset)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    } else {
+        let zone: chrono_tz::Tz = end_time.time_zone.as_ref()?.parse().ok()?;
+        chrono::DateTime::from_timestamp_millis(new_ms)?
+            .with_timezone(&zone)
+            .naive_local()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string()
+    };
+    let mut end = json!({"dateTime": new_date_time});
+    if let Some(zone) = &end_time.time_zone {
+        end["timeZone"] = json!(zone);
+    }
+    Some(end)
+}
+
 async fn calendar_delivery(
     gate: &Gate,
     config: &Config,
@@ -795,6 +859,12 @@ async fn calendar_delivery(
             "calendar_write_unknown_readback_not_confirmed",
         );
     }
+    // Standard AutoCal behavior: once a one-off task reaches a terminal state,
+    // release the unused part of its timebox by moving `end` to the rounded-up
+    // completion time. Recurring instances and all-day events are untouched;
+    // the event's own start/summary/description are preserved.
+    let completed_ms = item.payload["completed_ms"].as_i64().unwrap_or(now);
+    let end = trim_end(&event, completed_ms);
     let description = match merge_description(
         &event.description,
         item.payload["summary"].as_str().ok_or("summary_missing")?,
@@ -817,7 +887,7 @@ async fn calendar_delivery(
     properties.remove("autocal.progress_ms");
     gate.connection().execute("UPDATE delivery_outbox SET phase='SENDING',attempts=attempts+1 WHERE run_id=?1 AND channel='calendar' AND part=?2",
         params![item.run,item.part]).map_err(|_|"calendar_delivery_intent_failed")?;
-    match calendar.result(&event, &description, properties).await {
+    match calendar.result(&event, &description, properties, end).await {
         Ok(()) | Err(PatchError::Unknown) => update(
             gate,
             item,
@@ -872,6 +942,7 @@ mod tests {
             event: &crate::calendar::Event,
             description: &str,
             properties: std::collections::BTreeMap<String, String>,
+            end: Option<Value>,
         ) -> std::result::Result<(), PatchError> {
             self.writes.set(self.writes.get() + 1);
             if self.conflict.replace(false) {
@@ -884,6 +955,9 @@ mod tests {
             let mut current = self.event.borrow_mut();
             current.description = description.into();
             current.extended_properties.private = properties;
+            if let Some(end) = end {
+                current.extra.insert("end".into(), end);
+            }
             Err(PatchError::Unknown)
         }
     }
@@ -1196,5 +1270,130 @@ mod tests {
             "user edit\n<!-- AutoCal:begin -->\nnew\n<!-- AutoCal:end -->\nnew user edit"
         );
         assert!(merge_description("<!-- AutoCal:begin -->missing end", "new").is_err());
+    }
+
+    #[test]
+    fn trim_end_shrinks_one_off_events_and_skips_recurring_or_past_end() {
+        let event =
+            |value: Value| -> crate::calendar::Event { serde_json::from_value(value).unwrap() };
+        let one_off = event(json!({
+            "id": "e1", "etag": "v1", "summary": "task",
+            "start": {"dateTime": "2026-12-24T13:00:00+09:00", "timeZone": "Asia/Tokyo"},
+            "end": {"dateTime": "2026-12-24T17:00:00+09:00", "timeZone": "Asia/Tokyo"}
+        }));
+        let completed = 1_798_088_458_000_i64; // 2026-12-24 05:00:58 UTC = 14:00:58 JST
+        assert_eq!(
+            trim_end(&one_off, completed).unwrap(),
+            json!({"dateTime": "2026-12-24T14:01:00+09:00", "timeZone": "Asia/Tokyo"})
+        );
+        // Completing at the planned end or later leaves the event unchanged.
+        assert!(trim_end(&one_off, 1_798_099_200_000).is_none());
+        // Never move end before the event start.
+        let early = completed - 3 * 3_600_000;
+        assert_eq!(
+            trim_end(&one_off, early).unwrap()["dateTime"],
+            json!("2026-12-24T13:00:00+09:00")
+        );
+        let recurring = event(json!({
+            "id": "e2", "etag": "v1", "summary": "recurring",
+            "start": {"dateTime": "2026-12-24T13:00:00+09:00"},
+            "end": {"dateTime": "2026-12-24T17:00:00+09:00"},
+            "recurringEventId": "series"
+        }));
+        assert!(trim_end(&recurring, completed).is_none());
+        let recurring_with_rule = event(json!({
+            "id": "e3", "etag": "v1", "summary": "recurring",
+            "start": {"dateTime": "2026-12-24T13:00:00+09:00"},
+            "end": {"dateTime": "2026-12-24T17:00:00+09:00"},
+            "recurrence": ["RRULE:FREQ=DAILY"]
+        }));
+        assert!(trim_end(&recurring_with_rule, completed).is_none());
+        let all_day = event(json!({
+            "id": "e4", "etag": "v1", "summary": "all day",
+            "start": {"date": "2026-12-24"},
+            "end": {"date": "2026-12-25"}
+        }));
+        assert!(trim_end(&all_day, completed).is_none());
+        let zoned = event(json!({
+            "id": "e5", "etag": "v1", "summary": "zoned",
+            "start": {"dateTime": "2026-12-24T09:00:00", "timeZone": "America/New_York"},
+            "end": {"dateTime": "2026-12-24T12:00:00", "timeZone": "America/New_York"}
+        }));
+        let end = trim_end(&zoned, 1_798_124_458_000).unwrap();
+        assert_eq!(end["dateTime"], json!("2026-12-24T10:01:00"));
+        assert_eq!(end["timeZone"], json!("America/New_York"));
+    }
+
+    #[tokio::test]
+    async fn calendar_result_delivery_shrinks_finished_event_timebox() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            execution_mode: "trusted-account".into(),
+            calendar_id: "fixture@example.com".into(),
+            claimant: "fixture".into(),
+            state_directory: root.path().join("state"),
+            allowed_writers: vec![],
+            projects: std::collections::BTreeMap::new(),
+            browser_slots: vec![],
+            direct: None,
+            oauth: None,
+            acceptance_window: None,
+            handoff_regression: None,
+            backup: None,
+            service: None,
+        };
+        let ledger = crate::discovery::Ledger::open(&config).unwrap();
+        initialize(&ledger.gate).unwrap();
+        let gate = &ledger.gate;
+        gate.connection()
+            .execute(
+                "INSERT INTO event_instances(calendar_id,event_id,event_json,phase,reason,run_id,snapshot) \
+                 VALUES(?1,'event','{\"summary\":\"Fixture task\"}','STOPPING','verified','run','{}')",
+                [&config.calendar_id],
+            )
+            .unwrap();
+        gate.connection()
+            .execute(
+                "INSERT INTO scheduled_runs(run_id,created_ms,updated_ms) VALUES('run',0,0)",
+                [],
+            )
+            .unwrap();
+        let event: crate::calendar::Event = serde_json::from_value(json!({
+            "id": "event", "etag": "v1", "description": "original instructions",
+            "start": {"dateTime": "2026-12-24T13:00:00+09:00", "timeZone": "Asia/Tokyo"},
+            "end": {"dateTime": "2026-12-24T17:00:00+09:00", "timeZone": "Asia/Tokyo"},
+            "extendedProperties": {"private": {"autocal.run_id": "run", "autocal.claimant": "fixture"}}
+        }))
+        .unwrap();
+        let calendar = FaultCalendar {
+            event: RefCell::new(event),
+            writes: Cell::new(0),
+            conflict: Cell::new(false),
+        };
+        let completed_ms = 1_798_088_458_000_i64;
+        finish(
+            gate,
+            &config,
+            "run",
+            &json!({"run_id":"run","status":"UNVERIFIED","reason":"coverage_missing",
+                "project":"demo","session_id":null,"stop_verified":true,"checks":[],"artifacts":[]}),
+            completed_ms,
+        )
+        .unwrap();
+        let deliveries = root.path().join("telegram");
+        crate::supervisor::private_directory(&deliveries).unwrap();
+        drain(gate, &config, &calendar, completed_ms, Some(&deliveries))
+            .await
+            .unwrap();
+        let current = calendar.event.borrow();
+        assert_eq!(
+            current.extra.get("end").unwrap()["dateTime"],
+            json!("2026-12-24T14:01:00+09:00")
+        );
+        assert_eq!(
+            current.extra.get("end").unwrap()["timeZone"],
+            json!("Asia/Tokyo")
+        );
+        assert!(current.description.contains("AutoCal UNVERIFIED"));
     }
 }

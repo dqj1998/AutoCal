@@ -741,7 +741,10 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(fs::read_link(&link).unwrap(), login.join("Library/Keychains"));
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            login.join("Library/Keychains")
+        );
         // Existing link is idempotent, and a missing login keychain is a no-op.
         link_login_keychain(&runtime, &login).unwrap();
         let bare = root.path().join("bare");
