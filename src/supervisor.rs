@@ -144,6 +144,30 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn link_login_keychain(runtime: &Path, login_home: &Path) -> Result<()> {
+    let source = login_home.join("Library/Keychains");
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let library = runtime.join("home/Library");
+    fs::create_dir_all(&library)?;
+    let link = library.join("Keychains");
+    match fs::symlink_metadata(&link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            if fs::read_link(&link)? != source {
+                fs::remove_file(&link)?;
+                std::os::unix::fs::symlink(&source, &link)?;
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&source, &link)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 pub(crate) fn exclusive_lock(directory: &Path) -> Result<File> {
     private_directory(directory)?;
     let path = directory.join("supervisor.lock");
@@ -297,6 +321,14 @@ impl Supervisor {
             let directory = runtime.join(name);
             private_directory(&directory)?;
             command.env(variable, directory);
+        }
+        // macOS resolves the default login keychain through $HOME. Without
+        // this link, tasks that launch Chrome with a fresh temporary profile
+        // (e.g. headless render checks) get a "Keychain Not Found" dialog from
+        // SecurityAgent on every launch. Link only the keychain directory so
+        // the rest of the isolated HOME stays untouched.
+        if let Some(home) = std::env::var_os("HOME") {
+            link_login_keychain(&runtime, Path::new(&home))?;
         }
         // BrowserSkill publishes its daemon socket under the login home. The
         // executor keeps an isolated HOME, so point only the BrowserSkill
@@ -691,6 +723,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn runtime_home_links_login_keychain_when_present() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("login");
+        fs::create_dir_all(login.join("Library/Keychains")).unwrap();
+        let runtime = root.path().join("runtime");
+        private_directory(&runtime).unwrap();
+        private_directory(&runtime.join("home")).unwrap();
+        link_login_keychain(&runtime, &login).unwrap();
+        let link = runtime.join("home/Library/Keychains");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), login.join("Library/Keychains"));
+        // Existing link is idempotent, and a missing login keychain is a no-op.
+        link_login_keychain(&runtime, &login).unwrap();
+        let bare = root.path().join("bare");
+        fs::create_dir_all(bare.join("home")).unwrap();
+        link_login_keychain(&bare, &root.path().join("missing")).unwrap();
+        assert!(!bare.join("home/Library/Keychains").exists());
     }
 
     fn fixture(script: &str) -> (tempfile::TempDir, Gate, Supervisor) {
