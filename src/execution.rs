@@ -749,6 +749,7 @@ async fn admit_candidate(
         Err(_) => {
             return uncertain(
                 app,
+                project,
                 &run,
                 &instruction.project,
                 None,
@@ -1118,6 +1119,7 @@ async fn submit_prompt(
         Err(_) => {
             return uncertain(
                 app,
+                project,
                 run,
                 &instruction.project,
                 Some(session),
@@ -1134,23 +1136,56 @@ async fn submit_prompt(
     save(app, run, "EXECUTING", evidence).await
 }
 
+/// Terminalize a run whose delivery/outcome is uncertain, and retire the
+/// supervisor generation that handled it. Without the stop, a 499/timeout on
+/// prompt submission leaves the generation RUNNING and the repository lease
+/// held forever even though the run already has a durable result.
 async fn uncertain(
     app: &App,
+    project: &Project,
     run: &str,
-    project: &str,
+    alias: &str,
     session: Option<&str>,
     reason: &str,
     evidence: &Value,
 ) -> std::result::Result<(), Fault> {
+    let stop_verified = match rotate(app, project, session, true, true).await {
+        Ok(()) => {
+            close_browser_scope(&project.directory, evidence["browser_slot"].as_str());
+            true
+        }
+        Err(fault) => {
+            if let Some(config) = &app.schedule {
+                crate::ops::log_detail(
+                    config,
+                    "uncertain_stop_failed",
+                    &format!("{run}:{}:{}", fault.0.as_u16(), fault.1),
+                );
+            }
+            false
+        }
+    };
+    finish_uncertain(app, run, alias, session, reason, evidence, stop_verified).await
+}
+
+async fn finish_uncertain(
+    app: &App,
+    run: &str,
+    alias: &str,
+    session: Option<&str>,
+    reason: &str,
+    evidence: &Value,
+    stop_verified: bool,
+) -> std::result::Result<(), Fault> {
     let mut result = evidence.get("pending_result").cloned().unwrap_or_else(|| {
-        json!({"run_id":run,"project":project,"session_id":session,"status":"NEEDS_REVIEW","reason":reason,
+        json!({"run_id":run,"project":alias,"session_id":session,"status":"NEEDS_REVIEW","reason":reason,
             "stop_verified":false,"checks":evidence["checks"],"artifacts":[],"git":null})
     });
     // Preserve the verified publish/artifact/git evidence gathered before the
     // stop attempt; only the stop outcome is downgraded to NEEDS_REVIEW.
     result["status"] = json!("NEEDS_REVIEW");
     result["reason"] = json!(reason);
-    result["stop_verified"] = json!(false);
+    result["stop_verified"] = json!(stop_verified);
     finish(app, run, result).await
 }
 
@@ -1278,13 +1313,14 @@ async fn stop_with_result(
         .await
         .is_err()
     {
-        return uncertain(
+        return finish_uncertain(
             app,
             run,
             alias,
             Some(session),
             "owned_stop_unverified_repository_blocked",
             evidence,
+            false,
         )
         .await;
     }
@@ -2102,11 +2138,10 @@ pub(super) async fn reconcile(
         // A run whose stop was unverified can already have a durable result
         // while its generation and lease are still held. Retry retirement (with
         // forced release after quiesce failure/timeout) on every lifecycle
-        // tick. Ambiguous dispatch/preparation results stay blocked until their
-        // deadline or operator review, preserving the no-replay contract.
+        // tick. Ambiguous results remain NEEDS_REVIEW and are never replayed.
         let stop_unverified = serde_json::from_str::<Value>(result)
             .ok()
-            .is_some_and(|value| value["reason"] == "owned_stop_unverified_repository_blocked");
+            .is_some_and(|value| value["stop_verified"].as_bool() != Some(true));
         if run.stop_requested || stop_unverified {
             let session = (!run.session.is_empty()).then_some(run.session.as_str());
             if let Err(fault) = rotate(app, project, session, true, true).await
@@ -2227,6 +2262,7 @@ pub(super) async fn reconcile(
             );
             uncertain(
                 app,
+                project,
                 &run.run_id,
                 &run.project,
                 Some(&run.session),
@@ -2240,6 +2276,7 @@ pub(super) async fn reconcile(
     if run.session.is_empty() {
         uncertain(
             app,
+            project,
             &run.run_id,
             &run.project,
             None,
@@ -2266,6 +2303,7 @@ pub(super) async fn reconcile(
         let Some(mut pending) = evidence.get("pending_result").cloned() else {
             uncertain(
                 app,
+                project,
                 &run.run_id,
                 &run.project,
                 Some(&run.session),
@@ -2279,13 +2317,14 @@ pub(super) async fn reconcile(
             .await
             .is_err()
         {
-            uncertain(
+            finish_uncertain(
                 app,
                 &run.run_id,
                 &run.project,
                 Some(&run.session),
                 "owned_stop_unverified_repository_blocked",
                 &evidence,
+                false,
             )
             .await?;
             return Ok(true);

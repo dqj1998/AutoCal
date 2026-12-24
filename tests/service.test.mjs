@@ -639,23 +639,36 @@ test("persistent PREPARING and DISPATCHING recovery failures hit bounded timeout
     ));
     assert.equal(result.status, "NEEDS_REVIEW", dispatching.log());
     assert.equal(result.reason, "submission_delivery_unknown_no_retry");
-    assert.equal(result.stop_verified, false);
+    assert.equal(result.stop_verified, true);
     assert.equal(dispatching.query("SELECT phase FROM event_instances")[0].phase, "NEEDS_REVIEW");
+    assert.equal(dispatching.query("SELECT * FROM repository_leases").length, 0);
+    assert.ok(dispatching.query("SELECT phase FROM supervisor_generations").every((row) => row.phase === "STOPPED"));
     const persisted = JSON.parse(readFileSync(join(dispatching.directory, "runtime/data/synthetic-service.json")));
     assert.equal(persisted.prompts ?? 0, 0, "undelivered DISPATCHING must not invent a prompt");
     assert.match(readFileSync(join(dispatching.config.state_directory, "service.jsonl"), "utf8"), /dispatch_recovery_timeout/);
   } finally { await dispatching.close(); }
 });
 
-test("delivery-lost prompt is never resent, keeps the repository blocked, and has visible NEEDS_REVIEW", { timeout: 40_000 }, async () => {
+test("delivery-lost prompt is never resent, retires the generation/lease, and has visible NEEDS_REVIEW", { timeout: 40_000 }, async () => {
   const f = await fixture();
   try {
     f.setEvents([f.event("unknown", "fixture lost response")]); await f.start();
     const result = JSON.parse(await wait(() => f.query("SELECT result FROM scheduled_runs WHERE result IS NOT NULL")[0]?.result));
-    assert.equal(result.status, "NEEDS_REVIEW"); assert.equal(result.stop_verified, false);
-    await sleep(1200);
-    assert.equal((await (await f.request("/autocal/repository")).json()).blocked, true);
+    assert.equal(result.status, "NEEDS_REVIEW");
+    assert.equal(result.reason, "submission_delivery_unknown_no_retry");
+    assert.equal(result.stop_verified, true);
+    assert.equal(f.query("SELECT * FROM repository_leases").length, 0);
+    assert.ok(f.query("SELECT phase FROM supervisor_generations").every((row) => row.phase === "STOPPED"));
+    assert.equal((await (await f.request("/autocal/repository")).json()).blocked, false);
     assert.equal(JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json"))).prompts, 1);
+    await sleep(1200);
+    assert.equal(JSON.parse(readFileSync(join(f.directory, "runtime/data/synthetic-service.json"))).prompts, 1, "lost prompt is never replayed");
+    f.setEvents([f.event("after-unknown", "fixture success")]);
+    const next = JSON.parse(await wait(() => {
+      const rows = f.query("SELECT result FROM scheduled_runs WHERE run_id != '" + result.run_id + "' ORDER BY rowid DESC LIMIT 1");
+      return rows[0]?.result;
+    }));
+    assert.equal(next.status, "SUCCEEDED", f.log());
   } finally { await f.close(); }
 });
 
