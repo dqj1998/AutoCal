@@ -27,6 +27,27 @@ DEFAULT_USER_DATA = (
     Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
 )
 DEFAULT_NAMES = ("AutoCal Profile 2", "AutoCal Profile 3")
+# Large regenerable caches/files that are not needed for logins or extensions.
+# Copying them can consume many gigabytes; excluding them keeps browser-slot
+# profiles small enough for a nearly full Mac disk.
+DEFAULT_EXCLUDES = (
+    "Service Worker",
+    "File System",
+    "IndexedDB",
+    "Shared Dictionary",
+    "GPUCache",
+    "DawnWebGPUCache",
+    "DawnGraphiteCache",
+    "Code Cache",
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+    "History",
+    "Favicons",
+    "blob_storage",
+    "Sessions",
+    "Sessions_Encrypted",
+)
 
 
 def chrome_running() -> bool:
@@ -67,6 +88,12 @@ def main() -> int:
         help="Human-readable Chrome profile names matching --dirs",
     )
     parser.add_argument(
+        "--exclude",
+        nargs="*",
+        default=list(DEFAULT_EXCLUDES),
+        help="Top-level profile entries to skip (default: large caches/regenerable files; pass empty to copy everything)",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Actually copy profiles and update Local State (default: dry run)",
@@ -100,9 +127,16 @@ def main() -> int:
     local_state = json.loads(local_state_path.read_text(encoding="utf-8"))
     cache = local_state.setdefault("profile", {}).setdefault("info_cache", {})
     source_meta = dict(cache.get(args.source, {}))
+    excludes = set(args.exclude)
     for directory, name in zip(args.dirs, args.names):
         destination = root / directory
-        shutil.copytree(source, destination, symlinks=True)
+        root_resolved = root.resolve()
+        def ignore(src, names):
+            src_path = Path(src).resolve()
+            if src_path == source.resolve():
+                return {entry for entry in names if entry in excludes}
+            return set()
+        shutil.copytree(source, destination, symlinks=True, ignore=ignore)
         meta = dict(source_meta)
         meta["name"] = name
         meta["is_using_default_name"] = False
