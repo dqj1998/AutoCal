@@ -546,6 +546,15 @@ test("low-disk maintenance removes stale terminal workspaces, artifacts, and tmp
     try {
       database.prepare("UPDATE scheduled_runs SET updated_ms=? WHERE run_id=?")
         .run(Date.now() - 40 * 86_400_000, result.run_id);
+      // Older terminal rows whose workspaces are already gone must not starve
+      // the real stale workspace beyond the LIMIT 128 cleanup window.
+      const insertDummy = database.prepare(
+        "INSERT INTO scheduled_runs(run_id,evidence,result,created_ms,updated_ms) VALUES(?,'{}','{\\\"status\\\":\\\"REJECTED\\\"}',?,?)",
+      );
+      const older = Date.now() - 50 * 86_400_000;
+      for (let i = 0; i < 130; i += 1) {
+        insertDummy.run(i.toString(16).padStart(32, "0"), older, older);
+      }
     } finally { database.close(); }
     const staleWorkspace = join(f.config.state_directory, "workspaces", result.run_id);
     const staleArtifacts = join(f.config.state_directory, "artifacts", result.run_id);
@@ -569,13 +578,14 @@ test("low-disk maintenance removes stale terminal workspaces, artifacts, and tmp
     await wait(() => !existsSync(staleWorkspace) && !existsSync(staleArtifacts) && !existsSync(oldTmp), 15_000);
     assert.ok(existsSync(freshTmp), "fresh temp file must remain");
     const serviceLog = readFileSync(join(f.config.state_directory, "service.jsonl"), "utf8");
-    const cleanup = serviceLog.trim().split("\n").map((line) => JSON.parse(line))
-      .find((entry) => entry.event === "disk_cleanup");
-    assert.ok(cleanup, serviceLog);
-    const report = JSON.parse(cleanup.detail);
-    assert.equal(report.workspace_directories_removed, 1);
-    assert.equal(report.artifact_directories_removed, 1);
-    assert.equal(report.tmp_entries_removed, 1);
+    const cleanups = serviceLog.trim().split("\n").map((line) => JSON.parse(line))
+      .filter((entry) => entry.event === "disk_cleanup");
+    assert.ok(cleanups.length > 0, serviceLog);
+    const reports = cleanups.map((entry) => JSON.parse(entry.detail));
+    const sum = (field) => reports.reduce((total, report) => total + report[field], 0);
+    assert.equal(sum("workspace_directories_removed"), 1);
+    assert.equal(sum("artifact_directories_removed"), 1);
+    assert.equal(sum("tmp_entries_removed"), 1);
   } finally { await f.close(); }
 });
 

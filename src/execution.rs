@@ -22,6 +22,10 @@ static FIXTURE_FAULT_FIRED: std::sync::Mutex<Option<std::collections::BTreeSet<S
     std::sync::Mutex::new(None);
 static LAST_DISK_MAINTENANCE_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
+/// Pagination cursor over terminal `scheduled_runs` rows so repeated cleanup
+/// cycles advance past already-cleaned runs instead of re-scanning the same
+/// oldest LIMIT 128 window forever.
+static DISK_CLEANUP_CURSOR: std::sync::Mutex<Option<(i64, String)>> = std::sync::Mutex::new(None);
 
 fn failed(reason: &'static str) -> Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE, reason)
@@ -228,7 +232,7 @@ fn fixture_tuning<T: std::str::FromStr>(app: &App, key: &str, default: T) -> T {
 /// Best-effort cleanup when the filesystem is low: delete stale terminal-run
 /// workspace copies/artifacts and old executor tmp/cache entries. Active,
 /// undelivered or ambiguous runs are never touched.
-pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault> {
+pub(super) async fn disk_maintenance(app: &App, force: bool) -> std::result::Result<(), Fault> {
     let Some(config) = app.schedule.clone() else {
         return Ok(());
     };
@@ -240,7 +244,7 @@ pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault
         60_000_i64,
     )
     .max(0);
-    if last != 0 && now.saturating_sub(last) < interval {
+    if !force && last != 0 && now.saturating_sub(last) < interval {
         return Ok(());
     }
     let low_water = fixture_tuning(
@@ -261,20 +265,31 @@ pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault
     )
     .max(free);
     let before = now.saturating_sub(crate::ops::EMERGENCY_WORKSPACE_AGE_MS);
+    let (cursor_updated, cursor_run) =
+        DISK_CLEANUP_CURSOR
+            .lock()
+            .map_or((0_i64, String::new()), |guard| {
+                guard
+                    .as_ref()
+                    .map_or((0_i64, String::new()), |(updated, run)| {
+                        (*updated, run.clone())
+                    })
+            });
     let candidates: Vec<(String, i64)> = with_gate(app, move |gate| {
         let mut statement = gate
             .connection()
             .prepare(
                 "SELECT s.run_id,s.updated_ms FROM scheduled_runs s
                  WHERE s.result IS NOT NULL AND s.updated_ms<?1
+                 AND (s.updated_ms>?2 OR (s.updated_ms=?2 AND s.run_id>?3))
                  AND NOT EXISTS(SELECT 1 FROM delivery_outbox d WHERE d.run_id=s.run_id
                      AND d.phase NOT IN ('DELIVERED','DISABLED','NOT_CLAIMED'))
                  AND NOT EXISTS(SELECT 1 FROM coordinator_runs c WHERE c.run_id=s.run_id)
-                 ORDER BY s.updated_ms ASC LIMIT 128",
+                 ORDER BY s.updated_ms ASC, s.run_id ASC LIMIT 128",
             )
             .map_err(storage_fault_detail)?;
         statement
-            .query_map([before], |row| {
+            .query_map(params![before, cursor_updated, cursor_run], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })
             .map_err(storage_fault_detail)?
@@ -282,6 +297,13 @@ pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault
             .map_err(storage_fault_detail)
     })
     .await?;
+    let next_cursor = if candidates.len() >= 128 {
+        candidates
+            .last()
+            .map(|(run, updated_ms)| (*updated_ms, run.clone()))
+    } else {
+        None
+    };
     let retention_days = config
         .service
         .as_ref()
@@ -391,6 +413,9 @@ pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault
         + report["tmp_entries_removed"].as_u64().unwrap_or(0)
         + report["cache_entries_removed"].as_u64().unwrap_or(0)
         + report["cleanup_errors"].as_u64().unwrap_or(0);
+    if let Ok(mut guard) = DISK_CLEANUP_CURSOR.lock() {
+        *guard = next_cursor;
+    }
     if removed > 0 {
         crate::ops::log_detail(&config, "disk_cleanup", &report.to_string());
         eprintln!("AutoCal disk maintenance: {report}");
@@ -400,9 +425,16 @@ pub(super) async fn disk_maintenance(app: &App) -> std::result::Result<(), Fault
 
 pub(super) async fn admit(app: &App) -> std::result::Result<(), Fault> {
     let config = app.schedule.as_ref().ok_or_else(storage_fault)?;
-    if crate::ops::free_space(&config.state_directory).map_err(storage_fault_detail)?
-        < crate::ops::MIN_FREE_BYTES
-    {
+    let mut free = crate::ops::free_space(&config.state_directory).map_err(storage_fault_detail)?;
+    if free < crate::ops::MIN_FREE_BYTES {
+        // Admission pause must not wait for the periodic maintenance throttle:
+        // try one forced cleanup pass before refusing dispatch.
+        if let Err(fault) = disk_maintenance(app, true).await {
+            crate::ops::log_detail(config, "disk_maintenance_failed", fault.1);
+        }
+        free = crate::ops::free_space(&config.state_directory).map_err(storage_fault_detail)?;
+    }
+    if free < crate::ops::MIN_FREE_BYTES {
         return Err(failed("disk_below_min_free_new_execution_paused"));
     }
     let candidates = with_gate(app, |gate| {

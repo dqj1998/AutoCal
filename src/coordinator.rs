@@ -1462,7 +1462,7 @@ async fn reconcile(app: Arc<App>) -> std::result::Result<(), Fault> {
         .as_ref()
         .is_some_and(|config| !config.service.as_ref().is_some_and(|s| s.manual_only))
     {
-        if let Err(fault) = execution::disk_maintenance(&app).await
+        if let Err(fault) = execution::disk_maintenance(&app, false).await
             && let Some(config) = &app.schedule
         {
             crate::ops::log_detail(config, "disk_maintenance_failed", fault.1);
