@@ -76,6 +76,7 @@ pub(crate) fn run(path: &Path) -> Result<()> {
                     "description":format!("Synthetic authorized API acceptance only. Never execute. Nonce: {nonce}"),
                     "start":{"dateTime":start,"timeZone":"Asia/Tokyo"},
                     "end":{"dateTime":end,"timeZone":"Asia/Tokyo"},
+                    "reminders":{"useDefault":false,"overrides":[]},
                     "extendedProperties":{"private":{"autocal.acceptance":"non-executing","autocal.acceptance_nonce":nonce}}
                 })).await?;
             }
