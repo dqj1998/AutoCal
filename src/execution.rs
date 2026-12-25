@@ -1037,29 +1037,33 @@ async fn dispatch_prepared(
         }
     })
     .await?;
-    let fresh = source.get(&calendar_id, event_id).await;
-    if !fresh.is_ok_and(|event| {
-        crate::discovery::validate(config, &calendar_id, &event)
-            .is_ok_and(|(value, _)| value == *instruction)
-            && event
-                .extended_properties
-                .private
-                .get("autocal.run_id")
-                .map(String::as_str)
-                == Some(run)
-            && event
-                .extended_properties
-                .private
-                .get("autocal.claimant")
-                .map(String::as_str)
-                == Some(config.claimant.as_str())
-            && event
-                .extended_properties
-                .private
-                .get("autocal.state")
-                .map(String::as_str)
-                == Some("CLAIMED")
-    }) || !(0..=1_800_000).contains(&now_ms()?.saturating_sub(instruction.start_ms))
+    // A transient Calendar API failure is not a user edit: keep the run in
+    // PREPARING so reconciliation can retry instead of rejecting the task.
+    let fresh = source
+        .get(&calendar_id, event_id)
+        .await
+        .map_err(|_| failed("calendar_recheck_unavailable"))?;
+    if !(crate::discovery::validate(config, &calendar_id, &fresh)
+        .is_ok_and(|(value, _)| value == *instruction)
+        && fresh
+            .extended_properties
+            .private
+            .get("autocal.run_id")
+            .map(String::as_str)
+            == Some(run)
+        && fresh
+            .extended_properties
+            .private
+            .get("autocal.claimant")
+            .map(String::as_str)
+            == Some(config.claimant.as_str())
+        && fresh
+            .extended_properties
+            .private
+            .get("autocal.state")
+            .map(String::as_str)
+            == Some("CLAIMED"))
+        || !(0..=1_800_000).contains(&now_ms()?.saturating_sub(instruction.start_ms))
     {
         return stop_with_result(
             app,
