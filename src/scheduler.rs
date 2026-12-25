@@ -200,6 +200,59 @@ fn fixture_patch(
     crate::auth::durable_json(path, &fixture).map_err(|_| PatchError::Unknown)
 }
 
+type BackupRoundResult = Vec<(
+    String,
+    std::result::Result<crate::backup::SyncSummary, String>,
+)>;
+
+/// Run calendar backups on a dedicated OS thread so blocking external-volume
+/// I/O (macOS TCC prompts, unmounted disks) never stalls the scheduler's
+/// single-threaded runtime.
+fn spawn_backup_round(
+    config: Config,
+    fixture: Option<PathBuf>,
+    now_ms: i64,
+) -> std::io::Result<std::thread::JoinHandle<BackupRoundResult>> {
+    std::thread::Builder::new()
+        .name("autocal-calendar-backup".into())
+        .spawn(move || {
+            let calendars = config.calendar_ids();
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    return calendars
+                        .into_iter()
+                        .map(|calendar_id| (calendar_id, Err("backup_runtime_unavailable".into())))
+                        .collect();
+                }
+            };
+            let source = match runtime.block_on(Source::connect(&config, fixture.as_deref())) {
+                Ok(source) => source,
+                Err(reason) => {
+                    return calendars
+                        .into_iter()
+                        .map(|calendar_id| (calendar_id, Err(reason.clone())))
+                        .collect();
+                }
+            };
+            calendars
+                .into_iter()
+                .map(|calendar_id| {
+                    let result = runtime.block_on(crate::backup::sync(
+                        &source,
+                        &config,
+                        &calendar_id,
+                        now_ms,
+                    ));
+                    (calendar_id, result)
+                })
+                .collect()
+        })
+}
+
 pub(crate) fn worker(
     config: Config,
     fixture: Option<PathBuf>,
@@ -237,6 +290,8 @@ pub(crate) fn worker(
         let mut clock_fault_alerted = false;
         let mut source_fault_alerted = false;
         let mut backup_fault_alerted = false;
+        let mut backup_round: Option<std::thread::JoinHandle<BackupRoundResult>> = None;
+        let mut backup_blocked_logged = false;
         while !stopping.load(Ordering::Relaxed) {
             let tick = async {
                 let wall = std::time::SystemTime::now()
@@ -244,6 +299,58 @@ pub(crate) fn worker(
                     .map_err(|_| "delivery_clock_unavailable")?
                     .as_millis();
                 let now = i64::try_from(wall).map_err(|_| "delivery_clock_overflow")?;
+                if backup_round
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_finished())
+                {
+                    let joined = backup_round.take().map(|handle| handle.join());
+                    backup_blocked_logged = false;
+                    let results = match joined {
+                        Some(Ok(results)) => results,
+                        _ => config
+                            .calendar_ids()
+                            .into_iter()
+                            .map(|calendar_id| {
+                                (calendar_id, Err("backup_worker_panicked".into()))
+                            })
+                            .collect(),
+                    };
+                    let mut backup_failed: Option<String> = None;
+                    for (calendar_id, result) in results {
+                        match result {
+                            Ok(summary) => {
+                                if let Some(anomaly) = &summary.anomaly {
+                                    crate::ops::log_detail(
+                                        &config,
+                                        "calendar_backup_anomaly",
+                                        &format!("{calendar_id}:{anomaly}"),
+                                    );
+                                }
+                            }
+                            Err(reason) => {
+                                crate::ops::log_detail(
+                                    &config,
+                                    "calendar_backup_failed_per_calendar",
+                                    &format!("{calendar_id}:{reason}"),
+                                );
+                                if backup_failed.is_none() {
+                                    backup_failed = Some(reason);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(reason) = backup_failed {
+                        if !backup_fault_alerted {
+                            backup_fault_alerted = true;
+                            crate::ops::log_detail(&config, "calendar_backup_failed", &reason);
+                        }
+                    } else {
+                        if backup_fault_alerted {
+                            crate::ops::log(&config, "calendar_backup_recovered");
+                        }
+                        backup_fault_alerted = false;
+                    }
+                }
                 let source = match Source::connect(&config, fixture.as_deref()).await {
                     Ok(source) => {
                         if source_fault_alerted {
@@ -329,40 +436,32 @@ pub(crate) fn worker(
                             * 1000;
                 }
                 if now >= next_backup && !matches!(source, Source::Unavailable) {
-                    let mut backup_failed: Option<String> = None;
-                    for calendar_id in config.calendar_ids() {
-                        match crate::backup::sync(&source, &config, &calendar_id, now).await {
-                            Ok(summary) => {
-                                if let Some(anomaly) = &summary.anomaly {
+                    if backup_round.is_some() {
+                        // A previous backup worker is still blocked (for example on a
+                        // macOS TCC removable-volume prompt). Never join or await it from
+                        // the scheduler loop: keep scanning, claiming and delivering while
+                        // the isolated worker remains stuck, and skip overlapping rounds.
+                        if !backup_blocked_logged {
+                            backup_blocked_logged = true;
+                            crate::ops::log(
+                                &config,
+                                "calendar_backup_still_blocked_scheduler_continues",
+                            );
+                        }
+                    } else {
+                        match spawn_backup_round(config.clone(), fixture.clone(), now) {
+                            Ok(handle) => backup_round = Some(handle),
+                            Err(_) => {
+                                if !backup_fault_alerted {
+                                    backup_fault_alerted = true;
                                     crate::ops::log_detail(
                                         &config,
-                                        "calendar_backup_anomaly",
-                                        &format!("{calendar_id}:{anomaly}"),
+                                        "calendar_backup_failed",
+                                        "backup_worker_spawn_failed",
                                     );
                                 }
                             }
-                            Err(reason) => {
-                                crate::ops::log_detail(
-                                    &config,
-                                    "calendar_backup_failed_per_calendar",
-                                    &format!("{calendar_id}:{reason}"),
-                                );
-                                if backup_failed.is_none() {
-                                    backup_failed = Some(reason);
-                                }
-                            }
                         }
-                    }
-                    if let Some(reason) = backup_failed {
-                        if !backup_fault_alerted {
-                            backup_fault_alerted = true;
-                            crate::ops::log_detail(&config, "calendar_backup_failed", &reason);
-                        }
-                    } else {
-                        if backup_fault_alerted {
-                            crate::ops::log(&config, "calendar_backup_recovered");
-                        }
-                        backup_fault_alerted = false;
                     }
                     next_backup = now.saturating_add(config.backup_interval_ms());
                 }
